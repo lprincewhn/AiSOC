@@ -1,0 +1,9 @@
+[Unit]
+Description=SVHWB-1442 synthetic Sentinel verdict marker
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /etc/aisoc/sentinel-demo/svhwb1442/bridge.py
+User=root
+UMask=0077

@@ -1,0 +1,10 @@
+[Unit]
+Description=SVHWB-1442 allowlisted Sentinel verdict forwarding markers
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /etc/aisoc/sentinel-demo/svhwb1442-replay/forward_markers.py
+User=root
+UMask=0077
+TimeoutStartSec=20min

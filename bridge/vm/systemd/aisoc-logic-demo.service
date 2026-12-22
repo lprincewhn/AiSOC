@@ -1,0 +1,9 @@
+[Unit]
+Description=Deliver AiSOC synthetic outcome events to isolated Logic App
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /etc/aisoc/logic-demo/bridge.py

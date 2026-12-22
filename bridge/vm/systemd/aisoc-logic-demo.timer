@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll synthetic AiSOC outcomes every 30 seconds
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=30s
+Unit=aisoc-logic-demo.service
+
+[Install]
+WantedBy=timers.target
