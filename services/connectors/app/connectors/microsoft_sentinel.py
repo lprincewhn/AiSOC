@@ -13,14 +13,18 @@ import structlog
 
 from app.connectors._paging import read_linked_pages
 from app.connectors.base import BaseConnector, Capability, ConnectorSchema, Field
-from app.federated.query import UnifiedQuery
+from app.federated.query import Indicator, UnifiedQuery
 from app.federated.translators import to_kql
 
 logger = structlog.get_logger()
 
 _TOKEN_URL = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
 _SENTINEL_API = "https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg}/providers/Microsoft.OperationalInsights/workspaces/{workspace}/providers/Microsoft.SecurityInsights/incidents"
+_WORKSPACE_API = (
+    "https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg}/providers/Microsoft.OperationalInsights/workspaces/{workspace}"
+)
 _LOGS_API = "https://api.loganalytics.io/v1/workspaces/{workspace_id}/query"
+_SYSLOG_MESSAGE_FIELDS = frozenset({"SrcIpAddr", "DstIpAddr", "ActorUsername", "TargetUsername"})
 
 
 class MicrosoftSentinelConnector(BaseConnector):
@@ -68,21 +72,44 @@ class MicrosoftSentinelConnector(BaseConnector):
         self._resource_group = resource_group
         self._workspace = workspace
         self._access_token: str | None = None
+        self._logs_access_token: str | None = None
+        self._workspace_id: str | None = None
 
-    async def _authenticate(self) -> str:
+    async def _authenticate(self, scope: str = "https://management.azure.com/.default") -> str:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 _TOKEN_URL.format(tenant_id=self._tenant_id),
                 data={
                     "client_id": self._client_id,
                     "client_secret": self._client_secret,
-                    "scope": "https://management.azure.com/.default",
+                    "scope": scope,
                     "grant_type": "client_credentials",
                 },
             )
             resp.raise_for_status()
-            self._access_token = resp.json()["access_token"]
-            return self._access_token
+            token: str = resp.json()["access_token"]
+            if scope == "https://management.azure.com/.default":
+                self._access_token = token
+            return token
+
+    async def _get_workspace_id(self) -> str:
+        if self._workspace_id:
+            return self._workspace_id
+        if not self._access_token:
+            await self._authenticate()
+        url = _WORKSPACE_API.format(sub_id=self._subscription_id, rg=self._resource_group, workspace=self._workspace)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                url,
+                headers={"Authorization": f"Bearer {self._access_token}"},
+                params={"api-version": "2023-09-01"},
+            )
+            resp.raise_for_status()
+            workspace_id = resp.json().get("properties", {}).get("customerId")
+        if not workspace_id:
+            raise ValueError(f"Log Analytics workspace {self._workspace!r} has no customerId")
+        self._workspace_id = workspace_id
+        return workspace_id
 
     async def test_connection(self) -> dict[str, Any]:
         try:
@@ -133,21 +160,31 @@ class MicrosoftSentinelConnector(BaseConnector):
         return [self.normalize(i) for i in incidents]
 
     async def query(self, unified: UnifiedQuery) -> list[dict[str, Any]]:
-        """Run a translated KQL query against Log Analytics.
-
-        Sentinel KQL runs against the workspace's Log Analytics endpoint,
-        which uses a different API base than the Security Insights REST
-        endpoint used by ``fetch_alerts``. The federated layer scopes auth
-        to ``api.loganalytics.io`` separately from the management API.
-        """
-        if not self._access_token:
-            await self._authenticate()
+        """Run a translated KQL query against Log Analytics."""
+        workspace_id = await self._get_workspace_id()
+        if not self._logs_access_token:
+            self._logs_access_token = await self._authenticate("https://api.loganalytics.io/.default")
 
         kql = to_kql(unified, table="CommonSecurityLog")
+        if not unified.indicators or (
+            len(unified.indicators) == 1
+            and unified.indicators[0].field in _SYSLOG_MESSAGE_FIELDS
+            and unified.indicators[0].operator == "eq"
+        ):
+            syslog_query = unified
+            if unified.indicators:
+                indicator = unified.indicators[0]
+                syslog_query = UnifiedQuery(
+                    free_text=unified.free_text,
+                    indicators=(Indicator(field="SyslogMessage", operator="contains", value=indicator.value),),
+                    since_seconds=unified.since_seconds,
+                    limit=unified.limit,
+                )
+            kql = f"union isfuzzy=true ({kql}), ({to_kql(syslog_query, table='Syslog')})\n| take {unified.limit}"
         async with httpx.AsyncClient(timeout=60.0) as client:
-            url = _LOGS_API.format(workspace_id=self._workspace)
+            url = _LOGS_API.format(workspace_id=workspace_id)
             headers = {
-                "Authorization": f"Bearer {self._access_token}",
+                "Authorization": f"Bearer {self._logs_access_token}",
                 "Content-Type": "application/json",
             }
             resp = await client.post(url, headers=headers, json={"query": kql})

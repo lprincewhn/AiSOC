@@ -17,6 +17,7 @@ backend smoke tests live with the integration suite.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -354,51 +355,39 @@ async def test_splunk_query_refuses_an_index_value_carrying_spl(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sentinel_query_assembles_loganalytics_call(monkeypatch):
-    captured: dict[str, Any] = {}
+    requests: list[httpx.Request] = []
 
-    class _StubResponse:
-        status_code = 200
-
-        @staticmethod
-        def raise_for_status() -> None:
-            return None
-
-        @staticmethod
-        def json() -> dict[str, Any]:
-            # Log Analytics API shape: tables[].columns[] + rows[].
-            return {
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "login.microsoftonline.com":
+            scope = request.content.decode()
+            return httpx.Response(200, json={"access_token": "logs-token" if "api.loganalytics.io" in scope else "arm-token"})
+        if request.url.host == "management.azure.com":
+            assert request.headers["Authorization"] == "Bearer arm-token"
+            if request.url.path.endswith("/incidents"):
+                return httpx.Response(200, json={"value": []})
+            return httpx.Response(200, json={"properties": {"customerId": "workspace-guid"}})
+        assert request.url.host == "api.loganalytics.io"
+        assert request.url.path == "/v1/workspaces/workspace-guid/query"
+        assert request.headers["Authorization"] == "Bearer logs-token"
+        return httpx.Response(
+            200,
+            json={
                 "tables": [
                     {
-                        "columns": [
-                            {"name": "TimeGenerated"},
-                            {"name": "UserPrincipalName"},
-                        ],
+                        "columns": [{"name": "TimeGenerated"}, {"name": "UserPrincipalName"}],
                         "rows": [["2026-05-05T00:00:00Z", "alice@example.com"]],
                     }
                 ]
-            }
+            },
+        )
 
-    class _StubAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
+    real_client = httpx.AsyncClient
 
-        async def __aenter__(self):
-            return self
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        return real_client(*args, transport=httpx.MockTransport(handler), **kwargs)
 
-        async def __aexit__(self, *args):
-            return None
-
-        async def post(self, url, **kwargs):
-            captured["url"] = url
-            captured["json"] = kwargs.get("json") or {}
-            return _StubResponse()
-
-        async def get(self, url, **kwargs):
-            # Token-mint or workspace-info call — return empty body to keep
-            # the auth path happy without modeling the full OAuth dance.
-            return _StubResponse()
-
-    monkeypatch.setattr(httpx, "AsyncClient", _StubAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
 
     connector = MicrosoftSentinelConnector(
         tenant_id="tenant-uuid",
@@ -406,20 +395,87 @@ async def test_sentinel_query_assembles_loganalytics_call(monkeypatch):
         client_secret="fake-secret",
         subscription_id="sub-uuid",
         resource_group="rg",
-        workspace="workspace-uuid",
+        workspace="workspace-name",
     )
-    # Bypass the OAuth token mint so we go straight to the query.
-    connector._access_token = "fake-bearer"  # noqa: SLF001
 
     rows = await connector.query(_SAMPLE_QUERY)
     assert rows == [{"TimeGenerated": "2026-05-05T00:00:00Z", "UserPrincipalName": "alice@example.com"}]
-    # Log Analytics API path; workspace id must appear in the URL.
-    assert "loganalytics" in captured["url"].lower()
-    assert "workspace-uuid" in captured["url"]
-    # The KQL string must be in the request body.
-    body = captured["json"]
-    assert "query" in body
-    assert "user.name" in body["query"]
+    assert [request.url.host for request in requests] == [
+        "login.microsoftonline.com",
+        "management.azure.com",
+        "login.microsoftonline.com",
+        "api.loganalytics.io",
+    ]
+    assert "user.name" in json.loads(requests[-1].content)["query"]
+    assert requests[0].content.decode().find("management.azure.com") >= 0
+    assert requests[2].content.decode().find("api.loganalytics.io") >= 0
+    assert await connector.fetch_alerts() == []
+    assert requests[-1].url.path.endswith("/incidents")
+    assert requests[-1].headers["Authorization"] == "Bearer arm-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["SrcIpAddr", "DstIpAddr", "ActorUsername", "TargetUsername"])
+async def test_sentinel_query_searches_ssh_syslog_as_well_as_common_security_log(monkeypatch, field):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "login.microsoftonline.com":
+            scope = request.content.decode()
+            return httpx.Response(200, json={"access_token": "logs-token" if "api.loganalytics.io" in scope else "arm-token"})
+        if request.url.host == "management.azure.com":
+            return httpx.Response(200, json={"properties": {"customerId": "workspace-guid"}})
+        query = json.loads(request.content)["query"]
+        assert "CommonSecurityLog" in query
+        assert "Syslog" in query
+        assert 'SyslogMessage contains "203.0.113.7"' in query
+        assert "TimeGenerated > ago(3600s)" in query
+        return httpx.Response(
+            200,
+            json={
+                "tables": [{"columns": [{"name": "Computer"}, {"name": "TimeGenerated"}], "rows": [["test-vm", "2026-12-22T09:18:00Z"]]}]
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: real_client(*args, transport=httpx.MockTransport(handler), **kwargs))
+    connector = MicrosoftSentinelConnector(
+        tenant_id="tenant-uuid",
+        client_id="client-uuid",
+        client_secret="fake-secret",
+        subscription_id="sub-uuid",
+        resource_group="rg",
+        workspace="workspace-name",
+    )
+    query = UnifiedQuery(indicators=(Indicator(field=field, operator="eq", value="203.0.113.7"),))
+    assert await connector.query(query) == [{"Computer": "test-vm", "TimeGenerated": "2026-12-22T09:18:00Z"}]
+    assert requests[-1].headers["Authorization"] == "Bearer logs-token"
+
+
+@pytest.mark.asyncio
+async def test_sentinel_query_rejects_missing_workspace_guid(monkeypatch):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "login.microsoftonline.com":
+            return httpx.Response(200, json={"access_token": "arm-token"})
+        return httpx.Response(200, json={"properties": {}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: real_client(*args, transport=httpx.MockTransport(handler), **kwargs))
+    connector = MicrosoftSentinelConnector(
+        tenant_id="tenant-uuid",
+        client_id="client-uuid",
+        client_secret="fake-secret",
+        subscription_id="sub-uuid",
+        resource_group="rg",
+        workspace="workspace-name",
+    )
+    with pytest.raises(ValueError, match="has no customerId"):
+        await connector.query(_SAMPLE_QUERY)
+    assert [request.url.host for request in requests] == ["login.microsoftonline.com", "management.azure.com"]
 
 
 @pytest.mark.asyncio
