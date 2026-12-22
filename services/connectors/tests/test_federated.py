@@ -415,8 +415,19 @@ async def test_sentinel_query_assembles_loganalytics_call(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["SrcIpAddr", "DstIpAddr", "ActorUsername", "TargetUsername"])
-async def test_sentinel_query_searches_ssh_syslog_as_well_as_common_security_log(monkeypatch, field):
+@pytest.mark.parametrize(
+    ("field", "syslog_filter"),
+    [
+        ("SrcIpAddr", 'SyslogMessage contains "203.0.113.7"'),
+        ("DstIpAddr", 'SyslogMessage contains "203.0.113.7"'),
+        ("ActorUsername", 'SyslogMessage contains "203.0.113.7"'),
+        ("TargetUsername", 'SyslogMessage contains "203.0.113.7"'),
+        ("SrcHostname", 'Computer == "203.0.113.7"'),
+        ("DstHostname", 'Computer == "203.0.113.7"'),
+        ("Process", 'ProcessName == "203.0.113.7"'),
+    ],
+)
+async def test_sentinel_query_searches_ssh_syslog_as_well_as_common_security_log(monkeypatch, field, syslog_filter):
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -429,7 +440,7 @@ async def test_sentinel_query_searches_ssh_syslog_as_well_as_common_security_log
         query = json.loads(request.content)["query"]
         assert "CommonSecurityLog" in query
         assert "Syslog" in query
-        assert 'SyslogMessage contains "203.0.113.7"' in query
+        assert syslog_filter in query
         assert "TimeGenerated > ago(3600s)" in query
         return httpx.Response(
             200,

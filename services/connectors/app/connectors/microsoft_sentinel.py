@@ -25,6 +25,7 @@ _WORKSPACE_API = (
 )
 _LOGS_API = "https://api.loganalytics.io/v1/workspaces/{workspace_id}/query"
 _SYSLOG_MESSAGE_FIELDS = frozenset({"SrcIpAddr", "DstIpAddr", "ActorUsername", "TargetUsername"})
+_SYSLOG_HOST_FIELDS = frozenset({"SrcHostname", "DstHostname"})
 
 
 class MicrosoftSentinelConnector(BaseConnector):
@@ -168,15 +169,23 @@ class MicrosoftSentinelConnector(BaseConnector):
         kql = to_kql(unified, table="CommonSecurityLog")
         if not unified.indicators or (
             len(unified.indicators) == 1
-            and unified.indicators[0].field in _SYSLOG_MESSAGE_FIELDS
+            and unified.indicators[0].field in _SYSLOG_MESSAGE_FIELDS | _SYSLOG_HOST_FIELDS | {"Process"}
             and unified.indicators[0].operator == "eq"
         ):
             syslog_query = unified
             if unified.indicators:
                 indicator = unified.indicators[0]
+                if indicator.field in _SYSLOG_MESSAGE_FIELDS:
+                    syslog_indicator = Indicator(field="SyslogMessage", operator="contains", value=indicator.value)
+                else:
+                    syslog_indicator = Indicator(
+                        field="Computer" if indicator.field in _SYSLOG_HOST_FIELDS else "ProcessName",
+                        operator="eq",
+                        value=indicator.value,
+                    )
                 syslog_query = UnifiedQuery(
                     free_text=unified.free_text,
-                    indicators=(Indicator(field="SyslogMessage", operator="contains", value=indicator.value),),
+                    indicators=(syslog_indicator,),
                     since_seconds=unified.since_seconds,
                     limit=unified.limit,
                 )
