@@ -16,6 +16,7 @@ import uuid
 API_VERSION = "2024-03-01"
 RISK = {"low", "medium", "high", "critical"}
 LABEL_PREFIX = "AiSOC-Investigation-"
+VERDICTS = {"benign", "benign_true_positive", "false_positive", "needs_review", "true_positive"}
 
 
 class RequestError(RuntimeError):
@@ -67,7 +68,7 @@ def candidates(tenant):
     SELECT row_to_json(x)::text FROM (
       SELECT a.id::text AS alert_id, a.external_id AS incident_id,
              a.title, a.description, a.severity,
-             e.id::text AS verdict_event
+             e.id::text AS verdict_event, e.payload->>'verdict' AS verdict
       FROM alerts a
       JOIN investigation_runs r ON r.case_id=a.id::text AND r.tenant_id=a.tenant_id
       JOIN investigation_events e ON e.run_id=r.id AND e.tenant_id=r.tenant_id
@@ -170,6 +171,41 @@ def labels_for(run):
     return result
 
 
+def verdict_label(row):
+    verdict = row["verdict"]
+    if verdict not in VERDICTS:
+        raise ValueError("unexpected triage verdict")
+    return "AiSOC-Triage-Verdict-" + verdict
+
+
+def response_comment(run, row, run_id):
+    plan = run["responder"]
+    lines = [
+        "AiSOC deep investigation proposed response (dry-run; review before execution).",
+        "Alert: " + row["alert_id"] + "; run: " + run_id,
+    ]
+    for field, heading in (
+        ("recommended_actions", "Recommended actions"),
+        ("containment_steps", "Containment"),
+        ("eradication_steps", "Eradication"),
+        ("recovery_steps", "Recovery"),
+    ):
+        items = plan.get(field, [])
+        if not isinstance(items, list):
+            raise ValueError("invalid response plan steps")
+        if items:
+            lines.append(heading + ":")
+        for item in items[:10]:
+            if isinstance(item, dict) and field == "recommended_actions":
+                item = item.get("action")
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("invalid response recommendation")
+            lines.append("- " + " ".join(item.split())[:400])
+        if len(items) > 10:
+            lines.append("- Additional steps omitted; review the full plan in AiSOC.")
+    return "\n".join(lines)
+
+
 def write_labels(row, cred, access_token, desired):
     incident = read_incident(row, cred, access_token)
     props = incident["properties"]
@@ -208,6 +244,23 @@ def write_labels(row, cred, access_token, desired):
         raise RuntimeError("Sentinel labels were not confirmed")
 
 
+def write_comment(row, cred, access_token, run, run_id):
+    comment_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "aisoc-sentinel-response/" + row["incident_id"] + "/" + run_id))
+    incident_base, _, query_string = incident_url(cred, row["incident_id"]).partition("?")
+    url = incident_base + "/comments/" + comment_id + "?" + query_string
+    headers = {"Authorization": "Bearer " + access_token}
+    message = response_comment(run, row, run_id)
+    try:
+        comment = http_json("GET", url, headers=headers)
+    except RequestError as error:
+        if error.status != 404:
+            raise
+        http_json("PUT", url, headers={**headers, "Content-Type": "application/json"}, body={"properties": {"message": message}})
+        comment = http_json("GET", url, headers=headers)
+    if comment["properties"]["message"] != message:
+        raise RuntimeError("Sentinel comment ID collision or content mismatch")
+
+
 def main():
     tenant, base, cred = config()
     agent_token = pathlib.Path(os.environ["AISOC_AGENTS_TOKEN_FILE"]).read_text().strip()
@@ -220,6 +273,8 @@ def main():
             "CREATE TABLE IF NOT EXISTS runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
             " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)"
         )
+        if "response_delivered" not in {column[1] for column in db.execute("PRAGMA table_info(runs)")}:
+            db.execute("ALTER TABLE runs ADD COLUMN response_delivered INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE TABLE IF NOT EXISTS scope (tenant TEXT NOT NULL, workspace TEXT NOT NULL)")
         workspace = "/".join(cred[key] for key in ("subscriptionId", "resourceGroup", "workspaceName"))
         scope = db.execute("SELECT tenant, workspace FROM scope").fetchone()
@@ -230,12 +285,15 @@ def main():
             raise RuntimeError("state volume belongs to a different tenant or workspace")
         db.execute("CREATE TABLE IF NOT EXISTS absent (alert_id TEXT PRIMARY KEY, incident_id TEXT NOT NULL)")
         rows = candidates(tenant)
-        known = {row[0]: row for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered FROM runs")}
+        known = {
+            row[0]: row
+            for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered, response_delivered FROM runs")
+        }
         for row in rows:
             previous = known.get(row["alert_id"])
             if previous and (previous[1], previous[2], previous[3]) != (row["verdict_event"], row["incident_id"], row["title"]):
                 raise RuntimeError("alert verdict or Incident mapping changed; manual review required")
-        pending = [row for row in rows if row["alert_id"] not in known or not known[row["alert_id"]][5]]
+        pending = [row for row in rows if row["alert_id"] not in known or not known[row["alert_id"]][6]]
         absent = dict(db.execute("SELECT alert_id, incident_id FROM absent"))
         pending = [row for row in pending if absent.get(row["alert_id"]) != row["incident_id"]]
         if not pending:
@@ -294,10 +352,13 @@ def main():
         run = http_json("GET", base + "/api/v1/investigations/" + run_id, headers=agent_headers(tenant, agent_token))
         if run["status"] == "running":
             return
-        write_labels(row, cred, access_token, labels_for(run))
-        db.execute("UPDATE runs SET delivered=1 WHERE alert_id=?", (row["alert_id"],))
+        desired = labels_for(run)
+        desired.add(verdict_label(row))
+        write_labels(row, cred, access_token, desired)
+        write_comment(row, cred, access_token, run, run_id)
+        db.execute("UPDATE runs SET delivered=1, response_delivered=1 WHERE alert_id=?", (row["alert_id"],))
         db.commit()
-        print("labels confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
+        print("labels and recommendations confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
 
 
 if __name__ == "__main__":

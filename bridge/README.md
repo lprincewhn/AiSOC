@@ -54,12 +54,18 @@ deadline, workspace, or VM identity. The configured tenant is an authorization
 boundary, not a removable sample filter. One alert per invocation is processed:
 after checking that the Incident ID and title exist in the configured workspace,
 the bridge starts a deep investigation through the authenticated Agents API;
-on a later tick it checks the run and writes only bounded category/risk labels
-derived from the dry-run responder plan. It never puts suggestion prose or
-alert contents into Sentinel labels, changes Incident status, or executes a
-response action. A run without proposed actions (including a fallback plan
-after the model fails) is left for manual review, not labeled as successful.
-Full recommendations remain in AiSOC's investigation result.
+on a later tick it checks the run, appends the first triage verdict as a
+`AiSOC-Triage-Verdict-<verdict>` label, and writes bounded category/risk labels
+plus a Sentinel Incident comment containing proposed actions and
+containment/eradication/recovery steps from the dry-run response plan. The
+comment identifies the AiSOC alert and investigation run, explicitly requires
+human review, and limits each section to 10 steps of 400 characters each;
+the full plan remains in AiSOC. No alert body is copied to the comment or
+labels. The bridge does not change Sentinel's official classification/status
+or execute a response action. A run without proposed actions (including a
+fallback plan after the model fails) is left for manual review, not marked as
+delivered. Only send recommendations to a workspace authorized to receive
+the investigation's potentially sensitive proposal text.
 
 Build from the repository root with
 `docker build -f bridge/Sentinel.Dockerfile -t <your-image> .`, publish an
@@ -82,6 +88,9 @@ immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
   volume. Do not delete it on redeploy: it records launches before a request
     is sent, to avoid launching twice if the network fails ambiguously. Use a
     separate volume per tenant/workspace; the script refuses a mismatched scope.
+    The bridge upgrades older `runs` tables in place and backfills delivered
+    incidents without starting a second investigation. Incident comments use
+    stable IDs and are verified on retries; a conflicting comment fails closed.
 
 This is **not** automatically deployed. Verify the workspace, permissions,
 tenant, model data policy, cost and a synthetic Incident before enabling it.
