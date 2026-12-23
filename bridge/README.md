@@ -94,19 +94,3 @@ Likewise, a failed investigation blocks its row for review, not silent retries.
 Incidents returning 404 in the configured workspace are recorded as absent and
 not retried on later ticks; if one is subsequently created there, reconcile its
 entry in the `absent` table before processing it.
-
-### Live Sentinel label verification
-
-`python3 -m unittest bridge.tests.test_sentinel_live -v` is **opt-in**. Set
-`AISOC_SENTINEL_VERIFY_CREDENTIAL_FILE` to a private JSON credential file,
-`AISOC_SENTINEL_VERIFY_INCIDENT_ID` to one dedicated synthetic test Incident
-UUID, and `AISOC_SENTINEL_VERIFY_EXPECTED_TITLE` to its exact title (beginning
-with `SVHWB-` and containing `test`). With these inputs it first confirms a
-real GET using the configured service principal. The write check remains
-**skipped** unless `AISOC_SENTINEL_VERIFY_WRITE=1` is explicitly set after
-granting workspace-scoped Sentinel write permission. It runs the actual
-`write_labels` path, then GETs the Incident again to check the label and that
-the title, status, severity, owner, and existing labels stayed unchanged.
-It leaves `AiSOC-Investigation-LiveCheck` on that test Incident as evidence;
-no real alert, production Incident or other workspace should be selected.
-Passing the read check alone does **not** verify write authorization.
