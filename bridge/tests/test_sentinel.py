@@ -115,11 +115,13 @@ class SentinelBridgeTests(unittest.TestCase):
                 mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
                 mock.patch.object(bridge, "candidates", return_value=[ROW]),
                 mock.patch.object(bridge, "sentinel_token", return_value="token"),
-                mock.patch.object(bridge, "read_incident", side_effect=bridge.RequestError("GET", 404)),
+                mock.patch.object(bridge, "read_incident", side_effect=bridge.RequestError("GET", 404)) as read,
                 mock.patch.object(bridge, "http_json") as request,
             ):
                 bridge.main()
+                bridge.main()
             request.assert_not_called()
+            self.assertEqual(read.call_count, 1)
             with sqlite3.connect(root / "sentinel.sqlite") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
 
@@ -128,6 +130,17 @@ class SentinelBridgeTests(unittest.TestCase):
             bridge.labels_for({"status": "failed", "responder": {"risk_level": "high"}})
         with self.assertRaisesRegex(ValueError, "no dry-run"):
             bridge.labels_for({"status": "completed", "responder": {"risk_level": "high"}})
+        with self.assertRaisesRegex(ValueError, "no proposed actions"):
+            bridge.labels_for(
+                {
+                    "status": "completed",
+                    "responder": {
+                        "risk_level": "high",
+                        "dry_run": True,
+                        "recommended_actions": [],
+                    },
+                }
+            )
         labels = bridge.labels_for(
             {
                 "status": "completed",

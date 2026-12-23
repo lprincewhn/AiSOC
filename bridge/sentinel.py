@@ -156,6 +156,8 @@ def labels_for(run):
     risk = plan.get("risk_level")
     if risk not in RISK:
         raise ValueError("unexpected response risk level")
+    if not isinstance(plan.get("recommended_actions"), list) or not plan["recommended_actions"]:
+        raise ValueError("completed investigation has no proposed actions; review before labeling")
     result = {LABEL_PREFIX + "Completed", LABEL_PREFIX + "Risk-" + risk.title()}
     for field, label in (
         ("containment_steps", "Containment"),
@@ -218,6 +220,15 @@ def main():
             "CREATE TABLE IF NOT EXISTS runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
             " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)"
         )
+        db.execute("CREATE TABLE IF NOT EXISTS scope (tenant TEXT NOT NULL, workspace TEXT NOT NULL)")
+        workspace = "/".join(cred[key] for key in ("subscriptionId", "resourceGroup", "workspaceName"))
+        scope = db.execute("SELECT tenant, workspace FROM scope").fetchone()
+        if scope is None:
+            db.execute("INSERT INTO scope VALUES (?, ?)", (tenant, workspace))
+            db.commit()
+        elif scope != (tenant, workspace):
+            raise RuntimeError("state volume belongs to a different tenant or workspace")
+        db.execute("CREATE TABLE IF NOT EXISTS absent (alert_id TEXT PRIMARY KEY, incident_id TEXT NOT NULL)")
         rows = candidates(tenant)
         known = {row[0]: row for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered FROM runs")}
         for row in rows:
@@ -225,6 +236,8 @@ def main():
             if previous and (previous[1], previous[2], previous[3]) != (row["verdict_event"], row["incident_id"], row["title"]):
                 raise RuntimeError("alert verdict or Incident mapping changed; manual review required")
         pending = [row for row in rows if row["alert_id"] not in known or not known[row["alert_id"]][5]]
+        absent = dict(db.execute("SELECT alert_id, incident_id FROM absent"))
+        pending = [row for row in pending if absent.get(row["alert_id"]) != row["incident_id"]]
         if not pending:
             return
         access_token = sentinel_token(cred)
@@ -235,6 +248,11 @@ def main():
             except RequestError as error:
                 if error.status != 404 or candidate["alert_id"] in known:
                     raise
+                db.execute(
+                    "INSERT OR REPLACE INTO absent VALUES (?, ?)",
+                    (candidate["alert_id"], candidate["incident_id"]),
+                )
+                db.commit()
                 continue
             row = candidate
             break

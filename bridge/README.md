@@ -57,7 +57,9 @@ the bridge starts a deep investigation through the authenticated Agents API;
 on a later tick it checks the run and writes only bounded category/risk labels
 derived from the dry-run responder plan. It never puts suggestion prose or
 alert contents into Sentinel labels, changes Incident status, or executes a
-response action. Full recommendations remain in AiSOC's investigation result.
+response action. A run without proposed actions (including a fallback plan
+after the model fails) is left for manual review, not labeled as successful.
+Full recommendations remain in AiSOC's investigation result.
 
 Build from the repository root with
 `docker build -f bridge/Sentinel.Dockerfile -t <your-image> .`, publish an
@@ -78,7 +80,8 @@ immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
   boundary.
 - A persistent ReadWriteOnce volume for `sentinel.sqlite`. Back up this
   volume. Do not delete it on redeploy: it records launches before a request
-  is sent, to avoid launching twice if the network fails ambiguously.
+    is sent, to avoid launching twice if the network fails ambiguously. Use a
+    separate volume per tenant/workspace; the script refuses a mismatched scope.
 
 This is **not** automatically deployed. Verify the workspace, permissions,
 tenant, model data policy, cost and a synthetic Incident before enabling it.
@@ -88,3 +91,6 @@ may make a run unreadable. In that case (and after any ambiguous launch)
 the bridge fails closed: reconcile the run in AiSOC's ledger and state volume
 manually instead of resetting its SQLite row or launching another investigation.
 Likewise, a failed investigation blocks its row for review, not silent retries.
+Incidents returning 404 in the configured workspace are recorded as absent and
+not retried on later ticks; if one is subsequently created there, reconcile its
+entry in the `absent` table before processing it.
