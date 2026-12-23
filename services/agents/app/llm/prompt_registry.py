@@ -389,18 +389,20 @@ Respond ONLY with a JSON object:
 _RESPONDER_SYSTEM = """You are the ResponderAgent of an AI Security Operations Centre.
 Based on the forensic findings, generate a concrete incident response plan.
 All actions are DRY-RUN only — do NOT perform any real actions.
+Write the contents of containment_steps, eradication_steps, recovery_steps, and summary in Simplified Chinese.
+Keep the JSON keys and risk_level/risk enum values in English.
 
 Respond ONLY with a JSON object:
 {
   "recommended_actions": [
     {"priority": 1, "action": "...", "rationale": "...", "risk": "low|medium|high"}
   ],
-  "containment_steps": ["Step 1: ...", "Step 2: ..."],
-  "eradication_steps": ["..."],
-  "recovery_steps": ["..."],
+  "containment_steps": ["步骤 1：……", "步骤 2：……"],
+  "eradication_steps": ["……"],
+  "recovery_steps": ["……"],
   "estimated_effort_hours": 4.0,
   "risk_level": "low|medium|high|critical",
-  "summary": "Two-sentence response summary."
+  "summary": "用两句中文概述响应计划。"
 }
 """
 
@@ -580,7 +582,7 @@ def default_registry() -> PromptRegistry:
     reg.register("phishing.system", "1", _PHISHING_SYSTEM)
     reg.register("recon.system", "1", _RECON_SYSTEM)
     reg.register("forensic.system", "2", _FORENSIC_SYSTEM)
-    reg.register("responder.system", "1", _RESPONDER_SYSTEM)
+    reg.register("responder.system", "2", _RESPONDER_SYSTEM)
     reg.register("report_writer.system", "2", _REPORT_WRITER_SYSTEM)
     reg.register("playbook_drafter.system", "1", _PLAYBOOK_DRAFTER_SYSTEM)
     reg.register("deep_investigation.preamble", "1", _DEEP_INVESTIGATION_PREAMBLE)
