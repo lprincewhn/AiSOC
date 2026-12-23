@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aisoc-logic-bridge-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aisoc-logic-bridge
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: bridge
+              image: REPLACE_WITH_BRIDGE_IMAGE
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: AISOC_BRIDGE_USE_PSQL
+                  value: "1"
+                - name: AISOC_BRIDGE_CONFIG_DIR
+                  value: /run/secrets/aisoc-bridge
+                - name: AISOC_BRIDGE_STATE_DIR
+                  value: /var/lib/aisoc-bridge
+              envFrom:
+                - secretRef:
+                    name: aisoc-logic-bridge-postgres
+              volumeMounts:
+                - name: config
+                  mountPath: /run/secrets/aisoc-bridge
+                  readOnly: true
+                - name: state
+                  mountPath: /var/lib/aisoc-bridge
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi
+          volumes:
+            - name: config
+              secret:
+                secretName: aisoc-logic-bridge-config
+                defaultMode: 0440
+            - name: state
+              persistentVolumeClaim:
+                claimName: aisoc-logic-bridge-state

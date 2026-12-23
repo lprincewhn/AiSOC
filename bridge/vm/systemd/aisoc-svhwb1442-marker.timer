@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll committed synthetic AiSOC verdict for SVHWB-1442
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=aisoc-svhwb1442-marker.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry Sentinel verdict forwarding markers
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=aisoc-svhwb1442-verdict-forward.service
+
+[Install]
+WantedBy=timers.target

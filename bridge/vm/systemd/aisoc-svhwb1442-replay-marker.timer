@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll synthetic SVHWB-1442 replay verdicts every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=aisoc-svhwb1442-replay-marker.service
+
+[Install]
+WantedBy=timers.target

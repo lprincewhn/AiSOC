@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry allowlisted first-verdict labels on synthetic Sentinel Incidents
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=aisoc-svhwb1442-verdict-labels.service
+
+[Install]
+WantedBy=timers.target
