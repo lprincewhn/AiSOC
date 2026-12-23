@@ -1,0 +1,180 @@
+import importlib.util
+import json
+import os
+import pathlib
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+SOURCE = pathlib.Path(__file__).resolve().parents[1] / "sentinel.py"
+SPEC = importlib.util.spec_from_file_location("sentinel_bridge", SOURCE)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("cannot load Sentinel bridge")
+bridge = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(bridge)
+
+TENANT = "00000000-0000-0000-0000-000000000001"
+ALERT = "11111111-1111-1111-1111-111111111111"
+INCIDENT = "22222222-2222-2222-2222-222222222222"
+RUN = "33333333-3333-3333-3333-333333333333"
+CREDENTIAL = {
+    "tenant": TENANT,
+    "appId": "44444444-4444-4444-4444-444444444444",
+    "password": "test-only",
+    "subscriptionId": "55555555-5555-5555-5555-555555555555",
+    "resourceGroup": "rg-test",
+    "workspaceName": "law-test",
+}
+ROW = {
+    "alert_id": ALERT,
+    "incident_id": INCIDENT,
+    "verdict_event": "event-1",
+    "title": "Test Incident",
+    "description": "synthetic",
+    "severity": "low",
+}
+
+
+class SentinelBridgeTests(unittest.TestCase):
+    def test_config_is_not_tied_to_test_subscription_or_managed_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "sentinel.json").write_text(json.dumps(CREDENTIAL))
+            (root / "token").write_text("test-token")
+            env = {
+                "AISOC_SENTINEL_TENANT_ID": TENANT,
+                "AISOC_AGENTS_URL": "http://agents.internal:8084",
+                "AISOC_SENTINEL_CREDENTIAL_FILE": str(root / "sentinel.json"),
+                "AISOC_AGENTS_TOKEN_FILE": str(root / "token"),
+                "AISOC_BRIDGE_STATE_DIR": tmp,
+                "PGHOST": "db.internal",
+                "PGDATABASE": "aisoc",
+                "PGUSER": "reader",
+                "PGPASSWORD": "test-only",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(bridge.config()[2]["workspaceName"], "law-test")
+                with (
+                    mock.patch.object(bridge, "candidates", return_value=[ROW]),
+                    mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                    mock.patch.object(bridge, "read_incident", return_value={"properties": {"title": "Test Incident"}}),
+                    mock.patch.object(bridge, "write_labels") as write,
+                    mock.patch.object(
+                        bridge,
+                        "http_json",
+                        side_effect=[
+                            {"run_id": RUN},
+                            {
+                                "status": "completed",
+                                "responder": {
+                                    "dry_run": True,
+                                    "risk_level": "high",
+                                    "containment_steps": ["isolate"],
+                                    "recommended_actions": [{"action": "review"}],
+                                },
+                            },
+                        ],
+                    ) as request,
+                ):
+                    bridge.main()
+                    bridge.main()
+                    bridge.main()
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual(request.call_args_list[0].args[0], "POST")
+                self.assertIn("AiSOC-Investigation-Containment", write.call_args.args[-1])
+                with sqlite3.connect(root / "sentinel.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT run_id, delivered FROM runs").fetchone(), (RUN, 1))
+
+    def test_unknown_launch_does_not_trigger_second_investigation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "token").write_text("test-token")
+            env = {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
+                mock.patch.object(bridge, "candidates", return_value=[ROW]),
+                mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                mock.patch.object(bridge, "read_incident", return_value={"properties": {}}),
+                mock.patch.object(bridge, "http_json", side_effect=RuntimeError("request timed out")) as request,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    bridge.main()
+                with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
+                    bridge.main()
+            self.assertEqual(request.call_count, 1)
+
+    def test_other_workspace_incident_is_not_launched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "token").write_text("test-token")
+            env = {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
+                mock.patch.object(bridge, "candidates", return_value=[ROW]),
+                mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                mock.patch.object(bridge, "read_incident", side_effect=bridge.RequestError("GET", 404)),
+                mock.patch.object(bridge, "http_json") as request,
+            ):
+                bridge.main()
+            request.assert_not_called()
+            with sqlite3.connect(root / "sentinel.sqlite") as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+
+    def test_only_confirmed_dry_run_yields_bounded_labels(self):
+        with self.assertRaisesRegex(ValueError, "not completed"):
+            bridge.labels_for({"status": "failed", "responder": {"risk_level": "high"}})
+        with self.assertRaisesRegex(ValueError, "no dry-run"):
+            bridge.labels_for({"status": "completed", "responder": {"risk_level": "high"}})
+        labels = bridge.labels_for(
+            {
+                "status": "completed",
+                "responder": {
+                    "risk_level": "low",
+                    "dry_run": True,
+                    "recommended_actions": [{"text": "private data"}],
+                },
+            }
+        )
+        self.assertEqual(
+            labels,
+            {
+                "AiSOC-Investigation-Completed",
+                "AiSOC-Investigation-Risk-Low",
+                "AiSOC-Investigation-Actions-Proposed",
+            },
+        )
+
+    def test_write_preserves_incident_and_requires_readback(self):
+        incident = {
+            "name": INCIDENT,
+            "etag": '"etag-1"',
+            "properties": {
+                "title": ROW["title"],
+                "description": "keep",
+                "severity": "High",
+                "status": "New",
+                "labels": [{"labelName": "user-label"}],
+            },
+        }
+        after = {
+            **incident,
+            "properties": {
+                **incident["properties"],
+                "labels": [
+                    {"labelName": "user-label"},
+                    {"labelName": "AiSOC-Investigation-Completed"},
+                ],
+            },
+        }
+        with mock.patch.object(bridge, "read_incident", side_effect=[incident, after]), mock.patch.object(bridge, "http_json") as put:
+            bridge.write_labels(ROW, CREDENTIAL, "token", {"AiSOC-Investigation-Completed"})
+        self.assertEqual(put.call_args.kwargs["headers"]["If-Match"], '"etag-1"')
+        self.assertEqual(put.call_args.kwargs["body"]["properties"]["status"], "New")
+        self.assertEqual(put.call_args.kwargs["body"]["properties"]["labels"][0], {"labelName": "user-label"})
+
+
+if __name__ == "__main__":
+    unittest.main()

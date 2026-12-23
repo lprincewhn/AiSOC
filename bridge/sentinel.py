@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Opt-in Sentinel incident investigation bridge (one run per invocation)."""
+
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+API_VERSION = "2024-03-01"
+RISK = {"low", "medium", "high", "critical"}
+LABEL_PREFIX = "AiSOC-Investigation-"
+
+
+class RequestError(RuntimeError):
+    def __init__(self, method, status):
+        self.status = status
+        super().__init__(f"{method} request failed: HTTP {status}")
+
+
+def config():
+    required = (
+        "AISOC_SENTINEL_TENANT_ID",
+        "AISOC_AGENTS_URL",
+        "AISOC_AGENTS_TOKEN_FILE",
+        "AISOC_SENTINEL_CREDENTIAL_FILE",
+        "AISOC_BRIDGE_STATE_DIR",
+        "PGHOST",
+        "PGDATABASE",
+        "PGUSER",
+        "PGPASSWORD",
+    )
+    missing = [key for key in required if not os.environ.get(key)]
+    if missing:
+        raise ValueError("missing configuration: " + ", ".join(missing))
+    tenant = str(uuid.UUID(os.environ["AISOC_SENTINEL_TENANT_ID"]))
+    base = os.environ["AISOC_AGENTS_URL"].rstrip("/")
+    if urllib.parse.urlsplit(base).scheme not in ("http", "https") or not urllib.parse.urlsplit(base).netloc:
+        raise ValueError("invalid Agents URL")
+    cred = json.loads(pathlib.Path(os.environ["AISOC_SENTINEL_CREDENTIAL_FILE"]).read_text())
+    for key in ("tenant", "appId", "password", "subscriptionId", "resourceGroup", "workspaceName"):
+        if not isinstance(cred.get(key), str) or not cred[key]:
+            raise ValueError("missing Sentinel credential field: " + key)
+    for key in ("subscriptionId", "resourceGroup", "workspaceName"):
+        if not re.fullmatch(r"[\w.-]+", cred[key], flags=re.ASCII):
+            raise ValueError("invalid Sentinel resource field: " + key)
+    for key in ("tenant", "appId", "subscriptionId"):
+        uuid.UUID(cred[key])
+    return tenant, base, cred
+
+
+def query(sql):
+    result = subprocess.run(
+        ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql], check=True, capture_output=True, text=True, timeout=30
+    )
+    return [json.loads(line) for line in result.stdout.splitlines() if line]
+
+
+def candidates(tenant):
+    sql = f"""
+    SELECT row_to_json(x)::text FROM (
+      SELECT a.id::text AS alert_id, a.external_id AS incident_id,
+             a.title, a.description, a.severity,
+             e.id::text AS verdict_event
+      FROM alerts a
+      JOIN investigation_runs r ON r.case_id=a.id::text AND r.tenant_id=a.tenant_id
+      JOIN investigation_events e ON e.run_id=r.id AND e.tenant_id=r.tenant_id
+      WHERE a.tenant_id='{tenant}' AND a.connector_type='microsoft_sentinel'
+        AND e.kind='triage_verdict' AND e.payload->>'verdict' IS NOT NULL
+        AND r.status='completed'
+      ORDER BY a.created_at, a.id, e.created_at, e.id
+    ) x
+    """
+    result = {}
+    for row in query(sql):
+        try:
+            uuid.UUID(row["alert_id"])
+            uuid.UUID(row["incident_id"])
+        except (ValueError, TypeError):
+            continue
+        result.setdefault(row["alert_id"], row)
+    return list(result.values())
+
+
+def http_json(method, url, *, headers=None, body=None):
+    request = urllib.request.Request(
+        url,
+        method=method,
+        headers=headers or {},
+        data=json.dumps(body).encode() if body is not None else None,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise RequestError(method, error.code) from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"{method} request failed: network error") from error
+
+
+def sentinel_token(cred):
+    token_url = f"https://login.microsoftonline.com/{cred['tenant']}/oauth2/v2.0/token"
+    body = urllib.parse.urlencode(
+        {
+            "client_id": cred["appId"],
+            "client_secret": cred["password"],
+            "grant_type": "client_credentials",
+            "scope": "https://management.azure.com/.default",
+        }
+    ).encode()
+    request = urllib.request.Request(token_url, method="POST", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)["access_token"]
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Sentinel token request failed: HTTP {error.code}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError("Sentinel token request failed: network error") from error
+
+
+def incident_url(cred, incident_id):
+    return (
+        "https://management.azure.com/subscriptions/{subscriptionId}/resourceGroups/{resourceGroup}"
+        "/providers/Microsoft.OperationalInsights/workspaces/{workspaceName}"
+        "/providers/Microsoft.SecurityInsights/incidents/".format(**cred)
+        + str(uuid.UUID(incident_id))
+        + "?api-version="
+        + API_VERSION
+    )
+
+
+def read_incident(row, cred, access_token):
+    incident = http_json("GET", incident_url(cred, row["incident_id"]), headers={"Authorization": "Bearer " + access_token})
+    props = incident["properties"]
+    if incident["name"].lower() != row["incident_id"].lower() or props["title"].rstrip() != row["title"].rstrip():
+        raise RuntimeError("Sentinel Incident identity/title mismatch")
+    return incident
+
+
+def agent_headers(tenant, token):
+    return {"Authorization": "Bearer " + token, "X-AiSOC-Tenant-ID": tenant, "Content-Type": "application/json"}
+
+
+def labels_for(run):
+    if run.get("status") != "completed":
+        raise ValueError("investigation has not completed successfully")
+    plan = run.get("responder")
+    if not isinstance(plan, dict) or plan.get("dry_run") is not True:
+        raise ValueError("completed investigation has no dry-run response plan")
+    risk = plan.get("risk_level")
+    if risk not in RISK:
+        raise ValueError("unexpected response risk level")
+    result = {LABEL_PREFIX + "Completed", LABEL_PREFIX + "Risk-" + risk.title()}
+    for field, label in (
+        ("containment_steps", "Containment"),
+        ("eradication_steps", "Eradication"),
+        ("recovery_steps", "Recovery"),
+        ("recommended_actions", "Actions-Proposed"),
+    ):
+        if isinstance(plan.get(field), list) and plan[field]:
+            result.add(LABEL_PREFIX + label)
+    return result
+
+
+def write_labels(row, cred, access_token, desired):
+    incident = read_incident(row, cred, access_token)
+    props = incident["properties"]
+    existing = props.get("labels") or []
+    names = {item["labelName"] for item in existing}
+    if desired <= names:
+        return
+    update = {
+        key: props[key]
+        for key in (
+            "title",
+            "description",
+            "severity",
+            "status",
+            "owner",
+            "classification",
+            "classificationComment",
+            "classificationReason",
+        )
+        if key in props
+    }
+    update["labels"] = existing + [{"labelName": name} for name in sorted(desired - names)]
+    url = incident_url(cred, row["incident_id"])
+    http_json(
+        "PUT",
+        url,
+        headers={
+            "Authorization": "Bearer " + access_token,
+            "Content-Type": "application/json",
+            "If-Match": incident["etag"],
+        },
+        body={"properties": update},
+    )
+    after = read_incident(row, cred, access_token)
+    if not desired <= {item["labelName"] for item in after["properties"].get("labels") or []}:
+        raise RuntimeError("Sentinel labels were not confirmed")
+
+
+def main():
+    tenant, base, cred = config()
+    agent_token = pathlib.Path(os.environ["AISOC_AGENTS_TOKEN_FILE"]).read_text().strip()
+    if not agent_token:
+        raise ValueError("empty Agents token")
+    root = pathlib.Path(os.environ["AISOC_BRIDGE_STATE_DIR"])
+    root.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(root / "sentinel.sqlite") as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
+            " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)"
+        )
+        rows = candidates(tenant)
+        known = {row[0]: row for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered FROM runs")}
+        for row in rows:
+            previous = known.get(row["alert_id"])
+            if previous and (previous[1], previous[2], previous[3]) != (row["verdict_event"], row["incident_id"], row["title"]):
+                raise RuntimeError("alert verdict or Incident mapping changed; manual review required")
+        pending = [row for row in rows if row["alert_id"] not in known or not known[row["alert_id"]][5]]
+        if not pending:
+            return
+        access_token = sentinel_token(cred)
+        row = None
+        for candidate in pending:
+            try:
+                read_incident(candidate, cred, access_token)
+            except RequestError as error:
+                if error.status != 404 or candidate["alert_id"] in known:
+                    raise
+                continue
+            row = candidate
+            break
+        if row is None:
+            return
+        previous = known.get(row["alert_id"])
+        if previous is None:
+            body = {
+                "alert_summary": (row["title"] + "\n" + (row["description"] or "")[:1000])[:2000],
+                "raw_alert": {
+                    "alerts": [
+                        {
+                            "id": row["alert_id"],
+                            "title": row["title"],
+                            "description": (row["description"] or "")[:1000],
+                            "severity": row["severity"],
+                            "source": "microsoft_sentinel",
+                        }
+                    ]
+                },
+                "tenant_id": tenant,
+            }
+            db.execute(
+                "INSERT INTO runs (alert_id, verdict_event, incident_id, title, run_id) VALUES (?, ?, ?, ?, '')",
+                (row["alert_id"], row["verdict_event"], row["incident_id"], row["title"]),
+            )
+            db.commit()
+            launch = http_json(
+                "POST", base + "/api/v1/cases/" + row["alert_id"] + "/investigate", headers=agent_headers(tenant, agent_token), body=body
+            )
+            run_id = str(uuid.UUID(launch["run_id"]))
+            db.execute("UPDATE runs SET run_id=? WHERE alert_id=?", (run_id, row["alert_id"]))
+            db.commit()
+            print("investigation launched alert=" + row["alert_id"] + " run=" + run_id, flush=True)
+            return
+        run_id = previous[4]
+        if not run_id:
+            raise RuntimeError("investigation launch outcome unknown; reconcile before retrying")
+        run = http_json("GET", base + "/api/v1/investigations/" + run_id, headers=agent_headers(tenant, agent_token))
+        if run["status"] == "running":
+            return
+        write_labels(row, cred, access_token, labels_for(run))
+        db.execute("UPDATE runs SET delivered=1 WHERE alert_id=?", (row["alert_id"],))
+        db.commit()
+        print("labels confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+        json.JSONDecodeError,
+    ) as error:
+        print(f"Sentinel bridge failed: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -43,3 +43,48 @@ seconds). The SQLite ledger records acknowledged deliveries, but a crash
 between acknowledgement and recording can cause a duplicate. The Logic App
 demo has no durable receiver-side deduplication; this is at-least-once
 delivery, not production exactly-once processing.
+
+## Opt-in Sentinel investigation bridge
+
+`sentinel.py`, `Sentinel.Dockerfile`, and `k8s/sentinel.yaml` are a **separate,
+suspended** CronJob, not a replacement for the expired SVHWB-1442 replay
+scripts. It selects completed first-triage verdicts for Sentinel incidents
+within the configured AiSOC tenant, without a fixed manifest, event count,
+deadline, workspace, or VM identity. The configured tenant is an authorization
+boundary, not a removable sample filter. One alert per invocation is processed:
+after checking that the Incident ID and title exist in the configured workspace,
+the bridge starts a deep investigation through the authenticated Agents API;
+on a later tick it checks the run and writes only bounded category/risk labels
+derived from the dry-run responder plan. It never puts suggestion prose or
+alert contents into Sentinel labels, changes Incident status, or executes a
+response action. Full recommendations remain in AiSOC's investigation result.
+
+Build from the repository root with
+`docker build -f bridge/Sentinel.Dockerfile -t <your-image> .`, publish an
+immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
+**unsuspending** the CronJob, provision in the target namespace:
+
+- Secret `aisoc-sentinel-bridge-credentials`, with file keys `sentinel.json`
+  (`tenant`, `appId`, `password`, `subscriptionId`, `resourceGroup`,
+  `workspaceName`) and `agents-token` (the Agents service token). The named
+  Sentinel service principal must have write permission scoped to the target
+  workspace; a Reader grant is insufficient. Do not commit the credential
+  file or expose its contents in arguments or logs.
+- Secret `aisoc-sentinel-bridge-postgres` with `PGHOST`, `PGDATABASE`, `PGUSER`,
+  `PGPASSWORD`, and optional `PGPORT`/`PGSSLMODE`; the database user needs
+  read-only access to alerts and investigation ledger tables. Restrict database
+  and Agents network access to the cluster. Set the AiSOC tenant UUID and
+  internal Agents URL in the manifest; use TLS if traffic crosses a trust
+  boundary.
+- A persistent ReadWriteOnce volume for `sentinel.sqlite`. Back up this
+  volume. Do not delete it on redeploy: it records launches before a request
+  is sent, to avoid launching twice if the network fails ambiguously.
+
+This is **not** automatically deployed. Verify the workspace, permissions,
+tenant, model data policy, cost and a synthetic Incident before enabling it.
+The Agents investigation status/results endpoint is process-local; the
+bridge must reach the same stable Agents process through a run, or a restart
+may make a run unreadable. In that case (and after any ambiguous launch)
+the bridge fails closed: reconcile the run in AiSOC's ledger and state volume
+manually instead of resetting its SQLite row or launching another investigation.
+Likewise, a failed investigation blocks its row for review, not silent retries.

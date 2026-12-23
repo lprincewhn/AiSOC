@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aisoc-sentinel-bridge-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aisoc-sentinel-bridge
+spec:
+  schedule: "* * * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 120
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: bridge
+              image: REPLACE_WITH_SENTINEL_BRIDGE_IMAGE
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: AISOC_SENTINEL_TENANT_ID
+                  value: REPLACE_WITH_AISOC_TENANT_ID
+                - name: AISOC_AGENTS_URL
+                  value: REPLACE_WITH_PRIVATE_AGENTS_URL
+                - name: AISOC_AGENTS_TOKEN_FILE
+                  value: /run/secrets/aisoc/agents-token
+                - name: AISOC_SENTINEL_CREDENTIAL_FILE
+                  value: /run/secrets/aisoc/sentinel.json
+                - name: AISOC_BRIDGE_STATE_DIR
+                  value: /var/lib/aisoc-bridge
+              envFrom:
+                - secretRef:
+                    name: aisoc-sentinel-bridge-postgres
+              volumeMounts:
+                - name: credentials
+                  mountPath: /run/secrets/aisoc
+                  readOnly: true
+                - name: state
+                  mountPath: /var/lib/aisoc-bridge
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi
+          volumes:
+            - name: credentials
+              secret:
+                secretName: aisoc-sentinel-bridge-credentials
+                defaultMode: 0440
+            - name: state
+              persistentVolumeClaim:
+                claimName: aisoc-sentinel-bridge-state
