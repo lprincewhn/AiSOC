@@ -38,6 +38,28 @@ ROW = {
 
 
 class SentinelBridgeTests(unittest.TestCase):
+    def test_loop_polls_each_minute_and_prunes_only_daily(self):
+        with (
+            mock.patch.object(bridge, "main", side_effect=[None, RuntimeError("temporary failure"), None, KeyboardInterrupt]) as poll,
+            mock.patch.object(bridge.time, "monotonic", side_effect=[0, 0, 0, 60, 60, 86400, 86400, 86460]),
+            mock.patch.object(bridge.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                bridge.run_loop()
+        self.assertEqual([c.kwargs["cleanup"] for c in poll.call_args_list], [True, False, True, False])
+        self.assertEqual([c.args for c in sleep.call_args_list], [(60,), (60,), (60,)])
+
+    def test_loop_retries_failed_daily_cleanup_without_overlapping_slow_poll(self):
+        with (
+            mock.patch.object(bridge, "main", side_effect=[RuntimeError("database unavailable"), None, KeyboardInterrupt]) as poll,
+            mock.patch.object(bridge.time, "monotonic", side_effect=[0, 0, 90, 90, 91, 151]),
+            mock.patch.object(bridge.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                bridge.run_loop()
+        self.assertEqual([call.kwargs["cleanup"] for call in poll.call_args_list], [True, True, False])
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0,), (59,)])
+
     def test_config_is_not_tied_to_test_subscription_or_managed_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -208,6 +230,9 @@ class SentinelBridgeTests(unittest.TestCase):
                 mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
                 mock.patch.object(bridge, "candidates", return_value=[]),
             ):
+                bridge.main(cleanup=False)
+                with sqlite3.connect(root / "sentinel.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 4)
                 bridge.main()
             with sqlite3.connect(root / "sentinel.sqlite") as db:
                 self.assertEqual(

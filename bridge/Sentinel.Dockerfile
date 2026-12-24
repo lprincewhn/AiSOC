@@ -6,4 +6,4 @@ RUN apt-get update \
 
 COPY bridge/sentinel.py /opt/aisoc/sentinel.py
 USER 10001:10001
-ENTRYPOINT ["python3", "/opt/aisoc/sentinel.py"]
+ENTRYPOINT ["python3", "/opt/aisoc/sentinel.py", "--loop"]

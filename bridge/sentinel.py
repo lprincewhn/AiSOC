@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in Sentinel incident investigation bridge (one run per invocation)."""
+"""Opt-in Sentinel incident investigation bridge."""
 
 import json
 import os
@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -266,7 +267,7 @@ def write_comment(row, cred, access_token, run, run_id):
         raise RuntimeError("Sentinel comment ID collision or content mismatch")
 
 
-def main():
+def main(*, cleanup=True):
     tenant, base, cred = config()
     agent_token = pathlib.Path(os.environ["AISOC_AGENTS_TOKEN_FILE"]).read_text().strip()
     if not agent_token:
@@ -290,9 +291,10 @@ def main():
             db.commit()
         elif scope != (tenant, workspace):
             raise RuntimeError("state volume belongs to a different tenant or workspace")
-        db.execute("UPDATE runs SET delivered_at=CURRENT_TIMESTAMP WHERE delivered=1 AND response_delivered=1 AND delivered_at IS NULL")
-        db.execute("DELETE FROM runs WHERE delivered=1 AND response_delivered=1 AND delivered_at < datetime('now', '-7 days')")
-        db.commit()
+        if cleanup:
+            db.execute("UPDATE runs SET delivered_at=CURRENT_TIMESTAMP WHERE delivered=1 AND response_delivered=1 AND delivered_at IS NULL")
+            db.execute("DELETE FROM runs WHERE delivered=1 AND response_delivered=1 AND delivered_at < datetime('now', '-7 days')")
+            db.commit()
         db.execute("CREATE TABLE IF NOT EXISTS absent (alert_id TEXT PRIMARY KEY, incident_id TEXT NOT NULL)")
         known = {
             row[0]: row
@@ -374,18 +376,41 @@ def main():
         print("labels and recommendations confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
 
 
+BRIDGE_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    RuntimeError,
+    sqlite3.Error,
+    subprocess.SubprocessError,
+    json.JSONDecodeError,
+)
+
+
+def run_loop():
+    next_cleanup = time.monotonic()
+    while True:
+        start = time.monotonic()
+        cleanup = start >= next_cleanup
+        try:
+            main(cleanup=cleanup)
+        except BRIDGE_ERRORS as error:
+            print(f"Sentinel bridge poll failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        else:
+            if cleanup:
+                next_cleanup = start + 86400
+        time.sleep(max(0, 60 - (time.monotonic() - start)))
+
+
 if __name__ == "__main__":
     try:
-        main()
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        RuntimeError,
-        sqlite3.Error,
-        subprocess.SubprocessError,
-        json.JSONDecodeError,
-    ) as error:
+        if len(sys.argv) == 2 and sys.argv[1] == "--loop":
+            run_loop()
+        elif len(sys.argv) == 1:
+            main()
+        else:
+            raise ValueError("usage: sentinel.py [--loop]")
+    except BRIDGE_ERRORS as error:
         print(f"Sentinel bridge failed: {type(error).__name__}: {error}", file=sys.stderr)
         sys.exit(1)

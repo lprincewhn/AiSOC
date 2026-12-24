@@ -46,10 +46,12 @@ delivery, not production exactly-once processing.
 
 ## Opt-in Sentinel investigation bridge
 
-`sentinel.py`, `Sentinel.Dockerfile`, and `k8s/sentinel.yaml` are a **separate,
-suspended** CronJob, not a replacement for the expired SVHWB-1442 replay
-scripts. It selects completed first-triage verdicts for Sentinel incidents
-created within the last five minutes in the configured AiSOC tenant. Existing
+`sentinel.py`, `Sentinel.Dockerfile`, and `k8s/sentinel.yaml` define a **separate,
+opt-in** bridge, not a replacement for the expired SVHWB-1442 replay scripts.
+The image runs a single polling process: it checks once immediately and then
+every minute, without a Kubernetes CronJob. It selects completed first-triage
+verdicts for Sentinel incidents created within the last five minutes in the
+configured AiSOC tenant. Existing
 incomplete runs in SQLite remain eligible after that window so investigations
 can finish and partial deliveries can be retried; historical alerts with no
 recorded run are not backfilled. There is no fixed manifest, event count,
@@ -74,8 +76,10 @@ the investigation's potentially sensitive proposal text.
 
 Build from the repository root with
 `docker build -f bridge/Sentinel.Dockerfile -t <your-image> .`, publish an
-immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
-**unsuspending** the CronJob, provision in the target namespace:
+immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. The
+Deployment starts with **zero replicas**. Its PVC uses the existing
+`svhwb1768-disk` StorageClass; change that field when deploying to a cluster
+with a different class. Before scaling to one, provision in the target namespace:
 
 - Secret `aisoc-sentinel-bridge-credentials`, with file keys `sentinel.json`
   (`tenant`, `appId`, `password`, `subscriptionId`, `resourceGroup`,
@@ -94,15 +98,24 @@ immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
     is sent, to avoid launching twice if the network fails ambiguously. Use a
     separate volume per tenant/workspace; the script refuses a mismatched scope.
     The bridge upgrades older `runs` tables in place and backfills delivered
-    incidents without starting a second investigation. Each invocation removes
-    only fully delivered run records older than seven days since delivery;
-    incomplete runs are retained. Legacy completed rows without a delivery
+    incidents without starting a second investigation. On startup and then
+    once per 24 hours, it removes only fully delivered run records older than
+    seven days since delivery; it does not delete the SQLite file, the
+    `absent` table, or incomplete/ambiguous launches. A failed poll logs an
+    error and retries on the next tick; a poll taking longer than a minute
+    never overlaps itself. Legacy completed rows without a delivery
     timestamp begin their seven-day retention period on first upgrade.
     Incident comments use stable IDs and are verified on retries; a conflicting
     comment fails closed.
 
-This is **not** automatically deployed. Verify the workspace, permissions,
-tenant, model data policy, cost and a synthetic Incident before enabling it.
+This is **not** automatically deployed. A previous suspended
+`aisoc-sentinel-bridge` CronJob may still exist in the namespace: applying a
+Deployment of the same name does not remove it. Before scaling the Deployment
+from zero to **exactly one** replica, verify the old CronJob remains suspended,
+back up and inspect its SQLite PVC, and retire the CronJob after cutover to
+prevent concurrent writers. Never run two instances against the same state
+volume. Verify the workspace, permissions, tenant, model data policy, cost and
+a synthetic Incident before enabling it.
 The Agents investigation status/results endpoint is process-local; the
 bridge must reach the same stable Agents process through a run, or a restart
 may make a run unreadable. In that case (and after any ambiguous launch)
