@@ -63,7 +63,11 @@ def query(sql):
     return [json.loads(line) for line in result.stdout.splitlines() if line]
 
 
-def candidates(tenant):
+def candidates(tenant, pending_ids):
+    pending = ", ".join(f"'{uuid.UUID(alert_id)}'::uuid" for alert_id in pending_ids)
+    time_scope = "a.created_at >= NOW() - INTERVAL '5 minutes' AND a.created_at <= NOW()"
+    if pending:
+        time_scope = f"({time_scope} OR a.id IN ({pending}))"
     sql = f"""
     SELECT row_to_json(x)::text FROM (
       SELECT a.id::text AS alert_id, a.external_id AS incident_id,
@@ -75,6 +79,7 @@ def candidates(tenant):
       WHERE a.tenant_id='{tenant}' AND a.connector_type='microsoft_sentinel'
         AND e.kind='triage_verdict' AND e.payload->>'verdict' IS NOT NULL
         AND r.status='completed'
+        AND {time_scope}
       ORDER BY a.created_at, a.id, e.created_at, e.id
     ) x
     """
@@ -275,6 +280,8 @@ def main():
         )
         if "response_delivered" not in {column[1] for column in db.execute("PRAGMA table_info(runs)")}:
             db.execute("ALTER TABLE runs ADD COLUMN response_delivered INTEGER NOT NULL DEFAULT 0")
+        if "delivered_at" not in {column[1] for column in db.execute("PRAGMA table_info(runs)")}:
+            db.execute("ALTER TABLE runs ADD COLUMN delivered_at TEXT")
         db.execute("CREATE TABLE IF NOT EXISTS scope (tenant TEXT NOT NULL, workspace TEXT NOT NULL)")
         workspace = "/".join(cred[key] for key in ("subscriptionId", "resourceGroup", "workspaceName"))
         scope = db.execute("SELECT tenant, workspace FROM scope").fetchone()
@@ -283,12 +290,15 @@ def main():
             db.commit()
         elif scope != (tenant, workspace):
             raise RuntimeError("state volume belongs to a different tenant or workspace")
+        db.execute("UPDATE runs SET delivered_at=CURRENT_TIMESTAMP WHERE delivered=1 AND response_delivered=1 AND delivered_at IS NULL")
+        db.execute("DELETE FROM runs WHERE delivered=1 AND response_delivered=1 AND delivered_at < datetime('now', '-7 days')")
+        db.commit()
         db.execute("CREATE TABLE IF NOT EXISTS absent (alert_id TEXT PRIMARY KEY, incident_id TEXT NOT NULL)")
-        rows = candidates(tenant)
         known = {
             row[0]: row
             for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered, response_delivered FROM runs")
         }
+        rows = candidates(tenant, [alert_id for alert_id, previous in known.items() if not previous[6]])
         for row in rows:
             previous = known.get(row["alert_id"])
             if previous and (previous[1], previous[2], previous[3]) != (row["verdict_event"], row["incident_id"], row["title"]):
@@ -354,9 +364,12 @@ def main():
             return
         desired = labels_for(run)
         desired.add(verdict_label(row))
-        write_labels(row, cred, access_token, desired)
         write_comment(row, cred, access_token, run, run_id)
-        db.execute("UPDATE runs SET delivered=1, response_delivered=1 WHERE alert_id=?", (row["alert_id"],))
+        write_labels(row, cred, access_token, desired)
+        db.execute(
+            "UPDATE runs SET delivered=1, response_delivered=1, delivered_at=CURRENT_TIMESTAMP WHERE alert_id=?",
+            (row["alert_id"],),
+        )
         db.commit()
         print("labels and recommendations confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
 

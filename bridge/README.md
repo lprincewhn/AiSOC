@@ -49,17 +49,22 @@ delivery, not production exactly-once processing.
 `sentinel.py`, `Sentinel.Dockerfile`, and `k8s/sentinel.yaml` are a **separate,
 suspended** CronJob, not a replacement for the expired SVHWB-1442 replay
 scripts. It selects completed first-triage verdicts for Sentinel incidents
-within the configured AiSOC tenant, without a fixed manifest, event count,
-deadline, workspace, or VM identity. The configured tenant is an authorization
+created within the last five minutes in the configured AiSOC tenant. Existing
+incomplete runs in SQLite remain eligible after that window so investigations
+can finish and partial deliveries can be retried; historical alerts with no
+recorded run are not backfilled. There is no fixed manifest, event count,
+workspace, or VM identity. The configured tenant is an authorization
 boundary, not a removable sample filter. One alert per invocation is processed:
 after checking that the Incident ID and title exist in the configured workspace,
 the bridge starts a deep investigation through the authenticated Agents API;
-on a later tick it checks the run, appends the first triage verdict as a
-`AiSOC-Triage-Verdict-<verdict>` label, and writes bounded category/risk labels
-plus a Sentinel Incident comment containing proposed actions and
-containment/eradication/recovery steps from the dry-run response plan. The
-comment identifies the AiSOC alert and investigation run, explicitly requires
-human review, and limits each section to 10 steps of 400 characters each;
+on a later tick it checks the run, writes and verifies a Sentinel Incident
+comment containing proposed actions and containment/eradication/recovery steps
+from the dry-run response plan. The comment is written before the first triage
+verdict `AiSOC-Triage-Verdict-<verdict>` and bounded category/risk labels.
+These separate Sentinel requests are not atomic; a failed label update leaves
+the comment in place, and the next run verifies/reuses its stable ID before
+retrying the labels. The comment identifies the AiSOC alert and investigation
+run, explicitly requires human review, and limits each section to 10 steps of 400 characters each;
 the full plan remains in AiSOC. No alert body is copied to the comment or
 labels. The bridge does not change Sentinel's official classification/status
 or execute a response action. A run without proposed actions (including a
@@ -89,8 +94,12 @@ immutable digest, and replace the placeholders in `k8s/sentinel.yaml`. Before
     is sent, to avoid launching twice if the network fails ambiguously. Use a
     separate volume per tenant/workspace; the script refuses a mismatched scope.
     The bridge upgrades older `runs` tables in place and backfills delivered
-    incidents without starting a second investigation. Incident comments use
-    stable IDs and are verified on retries; a conflicting comment fails closed.
+    incidents without starting a second investigation. Each invocation removes
+    only fully delivered run records older than seven days since delivery;
+    incomplete runs are retained. Legacy completed rows without a delivery
+    timestamp begin their seven-day retention period on first upgrade.
+    Incident comments use stable IDs and are verified on retries; a conflicting
+    comment fails closed.
 
 This is **not** automatically deployed. Verify the workspace, permissions,
 tenant, model data policy, cost and a synthetic Incident before enabling it.

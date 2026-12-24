@@ -129,6 +129,143 @@ class SentinelBridgeTests(unittest.TestCase):
             with sqlite3.connect(root / "sentinel.sqlite") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
 
+    def test_recent_alerts_and_existing_incomplete_runs_are_queried(self):
+        with mock.patch.object(bridge, "query", return_value=[]) as query:
+            bridge.candidates(TENANT, [ALERT])
+        sql = query.call_args.args[0]
+        self.assertIn("a.created_at >= NOW() - INTERVAL '5 minutes'", sql)
+        self.assertIn("a.created_at <= NOW()", sql)
+        self.assertIn(f"'{ALERT}'::uuid", sql)
+        self.assertIn("a.tenant_id=", sql)
+        with self.assertRaises(ValueError):
+            bridge.candidates(TENANT, ["' OR true --"])
+
+    def test_comment_failure_prevents_labels_and_retries_existing_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "token").write_text("test-token")
+            env = {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp}
+            events = []
+
+            def comment(*args):
+                events.append("comment")
+                if events.count("comment") == 1:
+                    raise RuntimeError("comment unavailable")
+
+            def labels(*args):
+                events.append("labels")
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
+                mock.patch.object(bridge, "candidates", return_value=[ROW]) as candidates,
+                mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                mock.patch.object(bridge, "read_incident", return_value={"properties": {}}),
+                mock.patch.object(bridge, "write_comment", side_effect=comment),
+                mock.patch.object(bridge, "write_labels", side_effect=labels),
+                mock.patch.object(
+                    bridge,
+                    "http_json",
+                    side_effect=[
+                        {"run_id": RUN},
+                        {"status": "completed", "responder": {"dry_run": True, "risk_level": "low", "recommended_actions": ["review"]}},
+                        {"status": "completed", "responder": {"dry_run": True, "risk_level": "low", "recommended_actions": ["review"]}},
+                    ],
+                ) as request,
+            ):
+                bridge.main()
+                with self.assertRaisesRegex(RuntimeError, "comment unavailable"):
+                    bridge.main()
+                self.assertEqual(events, ["comment"])
+                with sqlite3.connect(root / "sentinel.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT response_delivered FROM runs").fetchone()[0], 0)
+                bridge.main()
+            self.assertEqual(events, ["comment", "comment", "labels"])
+            self.assertEqual([call.args[0] for call in request.call_args_list], ["POST", "GET", "GET"])
+            self.assertEqual(candidates.call_args.args[1], [ALERT])
+
+    def test_prunes_only_runs_fully_delivered_over_seven_days_ago(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "token").write_text("test-token")
+            with sqlite3.connect(root / "sentinel.sqlite") as db:
+                db.execute(
+                    "CREATE TABLE runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
+                    " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL,"
+                    " delivered INTEGER NOT NULL, response_delivered INTEGER NOT NULL, delivered_at TEXT)"
+                )
+                db.executemany(
+                    "INSERT INTO runs VALUES (?, 'event-1', ?, 'Test Incident', ?, ?, ?, ?)",
+                    [
+                        ("old-done", INCIDENT, RUN, 1, 1, "2020-01-01 00:00:00"),
+                        ("recent-done", INCIDENT, RUN, 1, 1, "2099-01-01 00:00:00"),
+                        ("old-incomplete", INCIDENT, RUN, 1, 0, "2020-01-01 00:00:00"),
+                        ("old-unconfirmed", INCIDENT, RUN, 0, 1, "2020-01-01 00:00:00"),
+                    ],
+                )
+            with (
+                mock.patch.dict(os.environ, {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp}),
+                mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
+                mock.patch.object(bridge, "candidates", return_value=[]),
+            ):
+                bridge.main()
+            with sqlite3.connect(root / "sentinel.sqlite") as db:
+                self.assertEqual(
+                    {row[0] for row in db.execute("SELECT alert_id FROM runs")},
+                    {"recent-done", "old-incomplete", "old-unconfirmed"},
+                )
+                self.assertEqual(
+                    db.execute("SELECT delivered_at FROM runs WHERE alert_id='old-incomplete'").fetchone()[0], "2020-01-01 00:00:00"
+                )
+
+    def test_label_failure_leaves_comment_and_retries_without_relaunch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "token").write_text("test-token")
+            with sqlite3.connect(root / "sentinel.sqlite") as db:
+                db.execute(
+                    "CREATE TABLE runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
+                    " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL,"
+                    " delivered INTEGER NOT NULL, response_delivered INTEGER NOT NULL)"
+                )
+                db.execute("INSERT INTO runs VALUES (?, 'event-1', ?, ?, ?, 0, 0)", (ALERT, INCIDENT, ROW["title"], RUN))
+            events = []
+
+            def comment(*args):
+                events.append("comment")
+
+            def labels(*args):
+                events.append("labels")
+                if events.count("labels") == 1:
+                    raise RuntimeError("label unavailable")
+
+            with (
+                mock.patch.dict(os.environ, {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp}),
+                mock.patch.object(bridge, "config", return_value=(TENANT, "http://agents", CREDENTIAL)),
+                mock.patch.object(bridge, "candidates", return_value=[ROW]),
+                mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                mock.patch.object(bridge, "read_incident", return_value={"properties": {}}),
+                mock.patch.object(bridge, "write_comment", side_effect=comment),
+                mock.patch.object(bridge, "write_labels", side_effect=labels),
+                mock.patch.object(
+                    bridge,
+                    "http_json",
+                    return_value={
+                        "status": "completed",
+                        "responder": {"dry_run": True, "risk_level": "low", "recommended_actions": ["review"]},
+                    },
+                ) as request,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "label unavailable"):
+                    bridge.main()
+                with sqlite3.connect(root / "sentinel.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT delivered, response_delivered FROM runs").fetchone(), (0, 0))
+                bridge.main()
+            self.assertEqual(events, ["comment", "labels", "comment", "labels"])
+            self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET"])
+            with sqlite3.connect(root / "sentinel.sqlite") as db:
+                self.assertEqual(db.execute("SELECT delivered, response_delivered FROM runs").fetchone(), (1, 1))
+
     def test_only_confirmed_dry_run_yields_bounded_labels(self):
         with self.assertRaisesRegex(ValueError, "not completed"):
             bridge.labels_for({"status": "failed", "responder": {"risk_level": "high"}})
@@ -267,6 +404,7 @@ class SentinelBridgeTests(unittest.TestCase):
             self.assertEqual(comment.call_count, 1)
             with sqlite3.connect(root / "sentinel.sqlite") as db:
                 self.assertEqual(db.execute("SELECT delivered, response_delivered FROM runs").fetchone(), (1, 1))
+                self.assertIsNotNone(db.execute("SELECT delivered_at FROM runs").fetchone()[0])
 
 
 if __name__ == "__main__":
