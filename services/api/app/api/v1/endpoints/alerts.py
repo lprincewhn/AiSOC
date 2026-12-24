@@ -124,6 +124,11 @@ class AlertResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class SentinelAlertReference(BaseModel):
+    id: uuid.UUID
+    status: str
+
+
 class AlertDetailResponse(AlertResponse):
     """Alert response enriched with everything the Investigation Rail needs.
 
@@ -1060,6 +1065,31 @@ async def get_alert_queue(
         page=page,
         page_size=page_size,
     )
+
+
+@router.get("/by-sentinel-incident/{incident_id}", response_model=SentinelAlertReference)
+async def get_alert_by_sentinel_incident(
+    incident_id: uuid.UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
+    db: TenantDBSession,
+) -> SentinelAlertReference:
+    """Resolve an incident to exactly one alert in the authenticated tenant."""
+    alerts = (
+        await db.execute(
+            select(Alert.id, Alert.status)
+            .where(
+                Alert.tenant_id == current_user.tenant_id,
+                Alert.connector_type == "microsoft_sentinel",
+                func.lower(Alert.external_id) == str(incident_id),
+            )
+            .limit(2)
+        )
+    ).all()
+    if not alerts:
+        raise HTTPException(status_code=404, detail="Sentinel incident alert not found")
+    if len(alerts) != 1:
+        raise HTTPException(status_code=409, detail="Sentinel incident maps to multiple alerts")
+    return SentinelAlertReference(id=alerts[0][0], status=alerts[0][1])
 
 
 @router.get("/{alert_id}/dlp-finding", summary="The alert's normalized DLP finding, if it is one")

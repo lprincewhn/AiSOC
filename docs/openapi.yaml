@@ -1087,6 +1087,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/alerts/by-sentinel-incident/{incident_id}:
+    get:
+      tags:
+      - alerts
+      summary: Get Alert By Sentinel Incident
+      description: Resolve an incident to exactly one alert in the authenticated tenant.
+      operationId: get_alert_by_sentinel_incident_api_v1_alerts_by_sentinel_incident__incident_id__get
+      security:
+      - HTTPBearer: []
+      parameters:
+      - name: incident_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Incident Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SentinelAlertReference'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/alerts/{alert_id}/dlp-finding:
     get:
       tags:
@@ -43467,6 +43497,20 @@ components:
       - rotated_from_id
       - active
       title: ScimTokenOut
+    SentinelAlertReference:
+      properties:
+        id:
+          type: string
+          format: uuid
+          title: Id
+        status:
+          type: string
+          title: Status
+      type: object
+      required:
+      - id
+      - status
+      title: SentinelAlertReference
     SessionTokens:
       properties:
         access_token:
