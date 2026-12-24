@@ -6,6 +6,14 @@ Sentinel workspace. `workflow.json` is the playbook definition. This does not
 modify the suspended investigation bridge in `bridge/k8s/sentinel.yaml` or any
 running Azure resource.
 
+The connection ID, API URL, API key and webhook URL may be left at their empty
+defaults for an initial **disabled** deployment. Empty values are not usable:
+create/authorize the named connection and set the API and webhook parameters
+before enabling either resource. `deployAutomationRule` defaults to `false`;
+create its **disabled** rule only after granting the verified Sentinel service
+principal Automation Contributor on the playbook's resource group, by
+deploying with `deployAutomationRule=true`. Never enable an unconfigured playbook.
+
 Once explicitly enabled, Sentinel's incident-updated rule invokes the incident
 trigger. The playbook rejects incidents outside the configured workspace, reads
 the current Incident through Azure Resource Manager (rather than trusting a
@@ -36,11 +44,13 @@ record analyst feedback or change the alert disposition: the
 `POST /feedback/alert-override` endpoint teaches the model an analyst verdict
 and must not be called on the basis of an automated Sentinel classification.
 
-Sentinel automation rules cannot select *only* changes to `classification` or
-identify *which* label was just added. Consequently the rule receives **all
-incident updates**, not only classification or verdict changes. An unrelated
-update to an incident already carrying a forwarding label can deliver it
-again; the receiver **must** deduplicate the stable `Idempotency-Key` and
+Sentinel automation rules cannot select changes to `classification` or identify
+*which* label was just added; an Updated rule also requires a change condition.
+The disabled rule therefore matches **label additions or a status change to
+Closed**. Classification changes on an Incident that is *already Closed* are
+not detected; the supported close transition synchronizes its classification
+once. An unrelated label addition to an incident already carrying a forwarding
+label can deliver it again; the receiver **must** deduplicate the stable `Idempotency-Key` and
 handle at-least-once delivery. More than one eligible label fails closed:
 remove stale verdict labels before retrying. Reopening a Sentinel incident
 does not reopen a previously closed AiSOC alert. The playbook never modifies
@@ -67,3 +77,38 @@ The published 2016 workflow JSON schema does not list
 Logic Apps documentation supports it. Bicep compilation does not replace
 validation in a disabled Azure deployment with a synthetic Incident before
 enabling the rule.
+
+To supply missing configuration, keep an ARM parameter file **outside the
+repository**, readable only by its owner (`chmod 600`), with the following
+shape. Use real HTTPS endpoints and an AiSOC key scoped to the target tenant:
+
+```json
+{
+  "workspaceName": { "value": "YOUR_SENTINEL_WORKSPACE" },
+  "sentinelTenantId": { "value": "YOUR_ENTRA_TENANT_UUID" },
+  "aisocApiBaseUrl": { "value": "YOUR_HTTPS_AISOC_API_BASE" },
+  "aisocApiKey": { "value": "YOUR_AISOC_API_KEY" },
+  "webhookUrl": { "value": "YOUR_HTTPS_WEBHOOK_URL" }
+}
+```
+
+With an authenticated Azure CLI and authorization on the target resource
+group, deploy the updated parameters without putting secrets on the command
+line:
+
+```bash
+az deployment group create --subscription YOUR_SUBSCRIPTION_UUID \
+  --resource-group YOUR_RESOURCE_GROUP \
+  --name aisoc-sentinel-triage-config \
+  --template-file bridge/logic-app/sentinel-triage.bicep \
+  --parameters @/private/path/triage.parameters.json
+```
+
+Only after verifying the Azure Security Insights service principal object ID
+in that Entra tenant and granting it `Microsoft Sentinel Automation
+Contributor` on the playbook's resource group should the operator add
+`"deployAutomationRule": {"value": true}` to that file and deploy again.
+Re-deploying the same template is idempotent but sets the workflow back to
+`Disabled`; enable the workflow and rule only after an authorized synthetic
+end-to-end check. A key in a local parameter file is still plaintext on that
+machine; remove it after configuring a more durable approved secret store.
