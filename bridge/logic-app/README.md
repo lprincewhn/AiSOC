@@ -56,6 +56,15 @@ remove stale verdict labels before retrying. Reopening a Sentinel incident
 does not reopen a previously closed AiSOC alert. The playbook never modifies
 Sentinel or executes response actions.
 
+The webhook action hides its URL and request, but exposes its HTTP response in
+the Logic App run history so operators can inspect the receiver's business
+status as well as the HTTP status. Configure only a receiver whose response
+contains no secrets or sensitive data: the **entire response** is visible to
+anyone with access to that run history. To hide it again, add `outputs` to
+`Post_webhook.runtimeConfiguration.secureData.properties` and redeploy. HTTP
+success does not confirm a downstream chat message was delivered; check the
+receiver's business code and its own delivery record.
+
 To prepare a deployment, supply the existing Sentinel connector connection
 resource ID, Microsoft Entra tenant ID, workspace name, HTTPS AiSOC API base
 URL, an AiSOC API key scoped to the intended tenant with `alerts:read` and

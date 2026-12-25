@@ -154,7 +154,7 @@
               "severity": "@body('Read_current_incident')?['properties']?['severity']"
             }
           },
-          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs"] } },
           "runAfter": {}
         }
       },
