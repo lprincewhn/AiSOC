@@ -1,24 +1,24 @@
-@description('Existing Sentinel Log Analytics workspace in this resource group.')
+@description('本资源组中现有的 Sentinel Log Analytics 工作区。')
 param workspaceName string
 
-@description('Microsoft Sentinel API connection resource ID. Provision this connection before enabling the playbook.')
+@description('Microsoft Sentinel API 连接的资源 ID。启用工作流前须创建此连接。')
 param sentinelConnectionId string = resourceId('Microsoft.Web/connections', 'aisoc-sentinel-triage-connection')
 
-@description('Microsoft Entra tenant containing the Sentinel workspace.')
+@description('Sentinel 工作区所属的 Microsoft Entra 租户。')
 param sentinelTenantId string
 
 @secure()
-@description('HTTPS webhook URL. Its receiver must deduplicate the Idempotency-Key header.')
+@description('HTTPS webhook URL。接收方须按 Idempotency-Key 请求头去重。')
 param webhookUrl string = ''
 
 @allowed(['feishu'])
-@description('Webhook message format. Only Feishu custom-bot webhooks are supported.')
+@description('Webhook 消息格式。目前仅支持飞书自定义机器人 webhook。')
 param webhookType string = 'feishu'
 
-@description('Name of the disabled playbook to provision.')
+@description('要创建的禁用状态工作流名称。')
 param playbookName string = 'aisoc-sentinel-triage'
 
-@description('Opt in to creating the disabled automation rule after the Sentinel service principal has permission to run this playbook.')
+@description('Sentinel 服务主体获得执行此工作流的权限后，选择创建禁用状态的自动化规则。')
 param deployAutomationRule bool = false
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2022-10-01' existing = {
@@ -57,7 +57,7 @@ resource playbook 'Microsoft.Logic/workflows@2019-05-01' = {
   }
 }
 
-// The notification reads only incidents with a newly added verdict label.
+// 通知规则仅在 Incident 新增标签时触发。
 resource automationRule 'Microsoft.SecurityInsights/automationRules@2024-09-01' = if (deployAutomationRule) {
   name: guid(workspace.id, playbookName)
   scope: workspace

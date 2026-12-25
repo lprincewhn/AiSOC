@@ -1067,13 +1067,17 @@ async def get_alert_queue(
     )
 
 
-@router.get("/by-sentinel-incident/{incident_id}", response_model=SentinelAlertReference)
+@router.get(
+    "/by-sentinel-incident/{incident_id}",
+    response_model=SentinelAlertReference,
+    summary="按 Sentinel Incident 查询告警",
+)
 async def get_alert_by_sentinel_incident(
     incident_id: uuid.UUID,
     current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
     db: TenantDBSession,
 ) -> SentinelAlertReference:
-    """Resolve an incident to exactly one alert in the authenticated tenant."""
+    """在已认证的租户内将 Sentinel Incident 唯一关联至一条告警。"""
     alerts = (
         await db.execute(
             select(Alert.id, Alert.status)

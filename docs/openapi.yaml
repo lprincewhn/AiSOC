@@ -1091,8 +1091,8 @@ paths:
     get:
       tags:
       - alerts
-      summary: Get Alert By Sentinel Incident
-      description: Resolve an incident to exactly one alert in the authenticated tenant.
+      summary: 按 Sentinel Incident 查询告警
+      description: 在已认证的租户内将 Sentinel Incident 唯一关联至一条告警。
       operationId: get_alert_by_sentinel_incident_api_v1_alerts_by_sentinel_incident__incident_id__get
       security:
       - HTTPBearer: []
