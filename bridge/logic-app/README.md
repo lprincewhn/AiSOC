@@ -24,9 +24,18 @@ matching `external_id`. Missing or ambiguous mappings fail the run, rather than
 updating another alert. It forwards only incidents carrying exactly one of
 `AiSOC-Triage-Verdict-needs_review` and
 `AiSOC-Triage-Verdict-true_positive` to the configured webhook, with a stable
-`Idempotency-Key` based on incident ID and label. It sends only the incident
-ID, AiSOC alert ID, verdict, title, and severity; never the incident's raw
-event or the investigation response plan.
+`Idempotency-Key` based on incident ID and label. `webhookType` is a Logic App
+workflow parameter (the Consumption equivalent of an environment setting);
+only `feishu` is supported. The message uses the Feishu custom bot's
+`msg_type=text` / `content.text` envelope. It reads the mapped AiSOC alert's
+title, description, first affected host and IP (shown separately; the alert
+does not prove that they form a pair), triage confidence
+(`ai_score` from 0 to 1, displayed as a percentage), AI summary and up to ten
+normalised recommendations. The verdict comes from the Sentinel label.
+Missing data is shown as `未提供`; this workflow does **not** derive the
+sample's HIDS-specific explanations, file hashes or actions. The outgoing
+notification can contain sensitive alert details:
+authorize its audience before enabling the rule.
 
 For a **Closed** Incident, the official Sentinel `classification` (not its
 AiSOC verdict label) determines the AiSOC alert **status**:
@@ -62,8 +71,11 @@ status as well as the HTTP status. Configure only a receiver whose response
 contains no secrets or sensitive data: the **entire response** is visible to
 anyone with access to that run history. To hide it again, add `outputs` to
 `Post_webhook.runtimeConfiguration.secureData.properties` and redeploy. HTTP
-success does not confirm a downstream chat message was delivered; check the
-receiver's business code and its own delivery record.
+success does not confirm a downstream chat message was delivered. A Feishu
+response with `code != 0` or no `code` fails the run; check the receiver's own
+delivery record to establish group delivery. Feishu does not guarantee
+deduplication from the `Idempotency-Key` header, so a repeated Sentinel update
+may post another message.
 
 To prepare a deployment, supply the existing Sentinel connector connection
 resource ID, Microsoft Entra tenant ID, workspace name, HTTPS AiSOC API base
@@ -97,7 +109,8 @@ shape. Use real HTTPS endpoints and an AiSOC key scoped to the target tenant:
   "sentinelTenantId": { "value": "YOUR_ENTRA_TENANT_UUID" },
   "aisocApiBaseUrl": { "value": "YOUR_HTTPS_AISOC_API_BASE" },
   "aisocApiKey": { "value": "YOUR_AISOC_API_KEY" },
-  "webhookUrl": { "value": "YOUR_HTTPS_WEBHOOK_URL" }
+  "webhookUrl": { "value": "YOUR_HTTPS_FEISHU_CUSTOM_BOT_URL" },
+  "webhookType": { "value": "feishu" }
 }
 ```
 

@@ -6,7 +6,8 @@
     "workspaceArmId": { "type": "String" },
     "aisocApiBaseUrl": { "type": "String" },
     "aisocApiKey": { "type": "SecureString" },
-    "webhookUrl": { "type": "SecureString" }
+    "webhookUrl": { "type": "SecureString" },
+    "webhookType": { "type": "String", "allowedValues": ["feishu"] }
   },
   "triggers": {
     "Microsoft_Sentinel_incident": {
@@ -136,6 +137,31 @@
       "type": "If",
       "expression": "@equals(length(body('Eligible_verdict_labels')), 1)",
       "actions": {
+        "Read_alert_detail": {
+          "type": "Http",
+          "inputs": {
+            "method": "GET",
+            "uri": "@concat(parameters('aisocApiBaseUrl'), '/api/v1/alerts/', body('Resolve_AiSOC_alert')?['id'])",
+            "headers": { "Authorization": "@concat('Bearer ', parameters('aisocApiKey'))" }
+          },
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runAfter": {}
+        },
+        "Format_recommendations": {
+          "type": "Select",
+          "inputs": {
+            "from": "@take(coalesce(body('Read_alert_detail')?['recommended_actions'], json('[]')), 10)",
+            "select": "@concat('· ', take(item()?['action'], 400))"
+          },
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runAfter": { "Read_alert_detail": ["Succeeded"] }
+        },
+        "Format_feishu_message": {
+          "type": "Compose",
+          "inputs": "@concat('告警：', take(coalesce(body('Read_alert_detail')?['title'], '未提供'), 200), decodeUriComponent('%0A'), '检测说明：', take(coalesce(body('Read_alert_detail')?['description'], '未提供'), 1000), decodeUriComponent('%0A'), '主机：', if(empty(coalesce(body('Read_alert_detail')?['affected_hosts'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_hosts'])), 100)), decodeUriComponent('%0A'), 'IP：', if(empty(coalesce(body('Read_alert_detail')?['affected_ips'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_ips'])), 45)), decodeUriComponent('%0A'), '研判：', replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', ''), ' · 置信度 ', if(equals(body('Read_alert_detail')?['ai_score'], null), '未提供', formatNumber(mul(float(body('Read_alert_detail')?['ai_score']), 100), '0')), decodeUriComponent('%0A'), '摘要：', take(coalesce(body('Read_alert_detail')?['ai_summary'], '未提供'), 1000), decodeUriComponent('%0A'), '处置建议：', decodeUriComponent('%0A'), if(empty(body('Format_recommendations')), '未提供，请人工核实', join(body('Format_recommendations'), decodeUriComponent('%0A'))))",
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runAfter": { "Format_recommendations": ["Succeeded"] }
+        },
         "Post_webhook": {
           "type": "Http",
           "inputs": {
@@ -146,16 +172,26 @@
               "Idempotency-Key": "@concat(last(split(triggerBody()?['object']?['id'], '/')), ':', first(body('Eligible_verdict_labels'))?['labelName'])"
             },
             "body": {
-              "type": "sentinel.incident.triage_verdict",
-              "incident_id": "@last(split(triggerBody()?['object']?['id'], '/'))",
-              "alert_id": "@body('Resolve_AiSOC_alert')?['id']",
-              "verdict": "@replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', '')",
-              "title": "@body('Read_current_incident')?['properties']?['title']",
-              "severity": "@body('Read_current_incident')?['properties']?['severity']"
+              "msg_type": "text",
+              "content": { "text": "@outputs('Format_feishu_message')" }
             }
           },
           "runtimeConfiguration": { "secureData": { "properties": ["inputs"] } },
-          "runAfter": {}
+          "runAfter": { "Format_feishu_message": ["Succeeded"] }
+        },
+        "Verify_Feishu_ack": {
+          "type": "If",
+          "expression": "@equals(body('Post_webhook')?['code'], 0)",
+          "actions": {},
+          "else": {
+            "actions": {
+              "Fail_Feishu_rejection": {
+                "type": "Terminate",
+                "inputs": { "runStatus": "Failed", "runError": { "code": "FeishuRejected", "message": "Feishu did not acknowledge the message; inspect the webhook HTTP response." } }
+              }
+            }
+          },
+          "runAfter": { "Post_webhook": ["Succeeded"] }
         }
       },
       "else": { "actions": {} },

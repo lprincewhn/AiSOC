@@ -18,6 +18,10 @@ param aisocApiKey string = ''
 @description('HTTPS webhook URL. Its receiver must deduplicate the Idempotency-Key header.')
 param webhookUrl string = ''
 
+@allowed(['feishu'])
+@description('Webhook message format. Only Feishu custom-bot webhooks are supported.')
+param webhookType string = 'feishu'
+
 @description('Name of the disabled playbook to provision.')
 param playbookName string = 'aisoc-sentinel-triage'
 
@@ -58,6 +62,9 @@ resource playbook 'Microsoft.Logic/workflows@2019-05-01' = {
       }
       webhookUrl: {
         value: webhookUrl
+      }
+      webhookType: {
+        value: webhookType
       }
     }
   }
