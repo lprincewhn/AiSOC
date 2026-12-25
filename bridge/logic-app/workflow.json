@@ -1,0 +1,153 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "$connections": { "type": "Object" },
+    "workspaceArmId": { "type": "String" },
+    "webhookUrl": { "type": "SecureString" },
+    "webhookType": { "type": "String", "allowedValues": ["feishu"] }
+  },
+  "triggers": {
+    "Microsoft_Sentinel_incident": {
+      "type": "ApiConnectionWebhook",
+      "inputs": {
+        "body": { "callback_url": "@{listCallbackUrl()}" },
+        "host": {
+          "connection": {
+            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+          }
+        },
+        "path": "/incident-creation"
+      }
+    }
+  },
+  "actions": {
+    "Validate_workspace": {
+      "type": "If",
+      "expression": "@startsWith(toLower(string(triggerBody()?['object']?['id'])), concat(toLower(parameters('workspaceArmId')), '/providers/microsoft.securityinsights/incidents/'))",
+      "actions": {},
+      "else": {
+        "actions": {
+          "Reject_wrong_workspace": {
+            "type": "Terminate",
+            "inputs": { "runStatus": "Failed", "runError": { "code": "InvalidIncident", "message": "Incident is not in the configured Sentinel workspace." } }
+          }
+        }
+      },
+      "runAfter": {}
+    },
+    "Read_current_incident": {
+      "type": "Http",
+      "inputs": {
+        "method": "GET",
+        "uri": "@concat('https://management.azure.com', triggerBody()?['object']?['id'], '?api-version=2024-03-01')",
+        "authentication": {
+          "type": "ManagedServiceIdentity",
+          "audience": "https://management.azure.com/"
+        }
+      },
+      "runAfter": { "Validate_workspace": ["Succeeded"] }
+    },
+    "Eligible_verdict_labels": {
+      "type": "Query",
+      "inputs": {
+        "from": "@coalesce(body('Read_current_incident')?['properties']?['labels'], json('[]'))",
+        "where": "@or(equals(item()?['labelName'], 'AiSOC-Triage-Verdict-needs_review'), equals(item()?['labelName'], 'AiSOC-Triage-Verdict-true_positive'))"
+      },
+      "runAfter": { "Read_current_incident": ["Succeeded"] }
+    },
+    "Reject_ambiguous_verdict": {
+      "type": "If",
+      "expression": "@greater(length(body('Eligible_verdict_labels')), 1)",
+      "actions": {
+        "Fail_ambiguous_verdict": {
+          "type": "Terminate",
+          "inputs": { "runStatus": "Failed", "runError": { "code": "AmbiguousVerdict", "message": "Remove stale AiSOC triage verdict labels before forwarding." } }
+        }
+      },
+      "else": { "actions": {} },
+      "runAfter": { "Eligible_verdict_labels": ["Succeeded"] }
+    },
+    "Forward_eligible_verdict": {
+      "type": "If",
+      "expression": "@equals(length(body('Eligible_verdict_labels')), 1)",
+      "actions": {
+        "Read_incident_comments": {
+          "type": "Http",
+          "inputs": {
+            "method": "GET",
+            "uri": "@concat('https://management.azure.com', triggerBody()?['object']?['id'], '/comments?api-version=2024-03-01')",
+            "authentication": {
+              "type": "ManagedServiceIdentity",
+              "audience": "https://management.azure.com/"
+            }
+          },
+          "runtimeConfiguration": { "secureData": { "properties": ["outputs"] } },
+          "runAfter": {}
+        },
+        "Investigation_comments": {
+          "type": "Query",
+          "inputs": {
+            "from": "@coalesce(body('Read_incident_comments')?['value'], json('[]'))",
+            "where": "@and(startsWith(coalesce(item()?['properties']?['message'], ''), 'AiSOC deep investigation proposed response (dry-run; review before execution).'), contains(coalesce(item()?['properties']?['message'], ''), 'Recommended actions:'))"
+          },
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runAfter": { "Read_incident_comments": ["Succeeded"] }
+        },
+        "Verify_investigation_comment": {
+          "type": "If",
+          "expression": "@and(equals(length(body('Investigation_comments')), 1), empty(body('Read_incident_comments')?['nextLink']))",
+          "actions": {},
+          "else": {
+            "actions": {
+              "Fail_missing_investigation": {
+                "type": "Terminate",
+                "inputs": { "runStatus": "Failed", "runError": { "code": "InvestigationCommentMismatch", "message": "Expected exactly one complete AiSOC investigation comment on this Incident." } }
+              }
+            }
+          },
+          "runAfter": { "Investigation_comments": ["Succeeded"] }
+        },
+        "Format_feishu_message": {
+          "type": "Compose",
+          "inputs": "@concat('告警：', take(coalesce(body('Read_current_incident')?['properties']?['title'], '未提供'), 200), decodeUriComponent('%0A'), '检测说明：', take(coalesce(body('Read_current_incident')?['properties']?['description'], '未提供'), 1000), decodeUriComponent('%0A'), '主机/IP：未提供（请查看 Sentinel 实体）', decodeUriComponent('%0A'), '研判：', replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', ''), ' · 置信度 未提供', decodeUriComponent('%0A'), '摘要：未提供（请查看 Sentinel Incident）', decodeUriComponent('%0A'), '处置建议（深入调查草案，需人工核实）：', decodeUriComponent('%0A'), take(trim(last(split(first(body('Investigation_comments'))?['properties']?['message'], 'Recommended actions:'))), 2500))",
+          "runAfter": { "Verify_investigation_comment": ["Succeeded"] }
+        },
+        "Post_webhook": {
+          "type": "Http",
+          "inputs": {
+            "method": "POST",
+            "uri": "@parameters('webhookUrl')",
+            "headers": {
+              "Content-Type": "application/json",
+              "Idempotency-Key": "@concat(last(split(triggerBody()?['object']?['id'], '/')), ':', first(body('Eligible_verdict_labels'))?['labelName'])"
+            },
+            "body": {
+              "msg_type": "text",
+              "content": { "text": "@outputs('Format_feishu_message')" }
+            }
+          },
+          "runtimeConfiguration": { "secureData": { "properties": ["inputs"] } },
+          "runAfter": { "Format_feishu_message": ["Succeeded"] }
+        },
+        "Verify_Feishu_ack": {
+          "type": "If",
+          "expression": "@equals(body('Post_webhook')?['code'], 0)",
+          "actions": {},
+          "else": {
+            "actions": {
+              "Fail_Feishu_rejection": {
+                "type": "Terminate",
+                "inputs": { "runStatus": "Failed", "runError": { "code": "FeishuRejected", "message": "Feishu did not acknowledge the message; inspect the webhook HTTP response." } }
+              }
+            }
+          },
+          "runAfter": { "Post_webhook": ["Succeeded"] }
+        }
+      },
+      "else": { "actions": {} },
+      "runAfter": { "Reject_ambiguous_verdict": ["Succeeded"] }
+    }
+  },
+  "outputs": {}
+}
