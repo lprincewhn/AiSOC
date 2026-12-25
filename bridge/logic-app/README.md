@@ -6,64 +6,45 @@ Sentinel workspace. `workflow.json` is the playbook definition. This does not
 modify the suspended investigation bridge in `bridge/k8s/sentinel.yaml` or any
 running Azure resource.
 
-The connection ID, API URL, API key and webhook URL may be left at their empty
+The connection ID and webhook URL may be left at their empty
 defaults for an initial **disabled** deployment. Empty values are not usable:
-create/authorize the named connection and set the API and webhook parameters
+create/authorize the named connection and set the webhook parameter
 before enabling either resource. `deployAutomationRule` defaults to `false`;
 create its **disabled** rule only after granting the verified Sentinel service
 principal Automation Contributor on the playbook's resource group, by
 deploying with `deployAutomationRule=true`. Never enable an unconfigured playbook.
 
 Once explicitly enabled, Sentinel's incident-updated rule invokes the incident
-trigger. The playbook rejects incidents outside the configured workspace, reads
-the current Incident through Azure Resource Manager (rather than trusting a
-potentially stale trigger snapshot), and
-uses `GET /api/v1/alerts/by-sentinel-incident/{incident_id}` to find **exactly
-one** alert in the API key's tenant with `connector_type=microsoft_sentinel` and
-matching `external_id`. Missing or ambiguous mappings fail the run, rather than
-updating another alert. It forwards only incidents carrying exactly one of
+trigger. The playbook rejects incidents outside the configured workspace and
+reads the current Incident through Azure Resource Manager (rather than trusting
+a potentially stale trigger snapshot). It forwards only incidents carrying exactly one of
 `AiSOC-Triage-Verdict-needs_review` and
 `AiSOC-Triage-Verdict-true_positive` to the configured webhook, with a stable
 `Idempotency-Key` based on incident ID and label. `webhookType` is a Logic App
 workflow parameter (the Consumption equivalent of an environment setting);
 only `feishu` is supported. The message uses the Feishu custom bot's
-`msg_type=text` / `content.text` envelope. It reads the mapped AiSOC alert's
-title, description, first affected host and IP (shown separately; the alert
-does not prove that they form a pair), triage confidence
-(`ai_score` from 0 to 1, displayed as a percentage), AI summary and up to ten
-normalised recommendations. The verdict comes from the Sentinel label.
-Missing data is shown as `未提供`; this workflow does **not** derive the
+`msg_type=text` / `content.text` envelope. Its title and detection explanation
+come from the current Sentinel Incident; the verdict is the Sentinel label.
+The dry-run response plan comes from the unique Bridge-authored Sentinel
+Incident comment whose message starts with
+`AiSOC deep investigation proposed response`. Missing, ambiguous, or paginated
+comment results fail the run rather than sending incomplete or mismatched
+advice. The workflow never contacts the AiSOC API. Host/IP, confidence and AI
+summary are marked unavailable because the Incident does not carry those
+verified values. The advice is truncated to 2,500 characters; inspect the
+full Sentinel comment for the complete plan. It does **not** derive the
 sample's HIDS-specific explanations, file hashes or actions. The outgoing
 notification can contain sensitive alert details:
 authorize its audience before enabling the rule.
 
-For a **Closed** Incident, the official Sentinel `classification` (not its
-AiSOC verdict label) determines the AiSOC alert **status**:
-
-| Sentinel classification | AiSOC status |
-| --- | --- |
-| `TruePositive`, `BenignPositive` | `resolved` |
-| `FalsePositive` | `false_positive` |
-| `Undetermined` | `closed` |
-
-Unknown or missing classifications on Closed incidents fail the run. If the
-alert already has the desired status, the playbook skips the PATCH. An open
-incident's classification does not change AiSOC status. This does **not**
-record analyst feedback or change the alert disposition: the
-`POST /feedback/alert-override` endpoint teaches the model an analyst verdict
-and must not be called on the basis of an automated Sentinel classification.
-
-Sentinel automation rules cannot select changes to `classification` or identify
-*which* label was just added; an Updated rule also requires a change condition.
-The disabled rule therefore matches **label additions or a status change to
-Closed**. Classification changes on an Incident that is *already Closed* are
-not detected; the supported close transition synchronizes its classification
-once. An unrelated label addition to an incident already carrying a forwarding
+This replaces the earlier combined workflow: **Closed Incident classification
+is no longer synced to AiSOC**. Keep status changes in a separately authorized
+integration if needed. The automation rule matches **label additions only**.
+An unrelated label addition to an incident already carrying a forwarding
 label can deliver it again; the receiver **must** deduplicate the stable `Idempotency-Key` and
 handle at-least-once delivery. More than one eligible label fails closed:
-remove stale verdict labels before retrying. Reopening a Sentinel incident
-does not reopen a previously closed AiSOC alert. The playbook never modifies
-Sentinel or executes response actions.
+remove stale verdict labels before retrying. The playbook never modifies
+Sentinel, changes AiSOC status or executes response actions.
 
 The webhook action hides its URL and request, but exposes its HTTP response in
 the Logic App run history so operators can inspect the receiver's business
@@ -78,10 +59,9 @@ deduplication from the `Idempotency-Key` header, so a repeated Sentinel update
 may post another message.
 
 To prepare a deployment, supply the existing Sentinel connector connection
-resource ID, Microsoft Entra tenant ID, workspace name, HTTPS AiSOC API base
-URL, an AiSOC API key scoped to the intended tenant with `alerts:read` and
-`alerts:write`, and the authorized HTTPS webhook URL as **secure parameters**.
-Do not put either secret in parameter files, source control, CLI arguments, or
+resource ID, Microsoft Entra tenant ID, workspace name and the authorized
+HTTPS webhook URL as a **secure parameter**.
+Do not put the webhook URL in source control, CLI arguments, or
 logs. The connector identity and the playbook's system-assigned identity each
 need Sentinel Reader on that workspace; the
 Sentinel service identity needs Automation Contributor on the playbook resource
@@ -107,8 +87,6 @@ shape. Use real HTTPS endpoints and an AiSOC key scoped to the target tenant:
 {
   "workspaceName": { "value": "YOUR_SENTINEL_WORKSPACE" },
   "sentinelTenantId": { "value": "YOUR_ENTRA_TENANT_UUID" },
-  "aisocApiBaseUrl": { "value": "YOUR_HTTPS_AISOC_API_BASE" },
-  "aisocApiKey": { "value": "YOUR_AISOC_API_KEY" },
   "webhookUrl": { "value": "YOUR_HTTPS_FEISHU_CUSTOM_BOT_URL" },
   "webhookType": { "value": "feishu" }
 }

@@ -4,8 +4,6 @@
   "parameters": {
     "$connections": { "type": "Object" },
     "workspaceArmId": { "type": "String" },
-    "aisocApiBaseUrl": { "type": "String" },
-    "aisocApiKey": { "type": "SecureString" },
     "webhookUrl": { "type": "SecureString" },
     "webhookType": { "type": "String", "allowedValues": ["feishu"] }
   },
@@ -50,23 +48,13 @@
       },
       "runAfter": { "Validate_workspace": ["Succeeded"] }
     },
-    "Resolve_AiSOC_alert": {
-      "type": "Http",
-      "inputs": {
-        "method": "GET",
-        "uri": "@concat(parameters('aisocApiBaseUrl'), '/api/v1/alerts/by-sentinel-incident/', last(split(triggerBody()?['object']?['id'], '/')))",
-        "headers": { "Authorization": "@concat('Bearer ', parameters('aisocApiKey'))" }
-      },
-      "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
-      "runAfter": { "Read_current_incident": ["Succeeded"] }
-    },
     "Eligible_verdict_labels": {
       "type": "Query",
       "inputs": {
         "from": "@coalesce(body('Read_current_incident')?['properties']?['labels'], json('[]'))",
         "where": "@or(equals(item()?['labelName'], 'AiSOC-Triage-Verdict-needs_review'), equals(item()?['labelName'], 'AiSOC-Triage-Verdict-true_positive'))"
       },
-      "runAfter": { "Resolve_AiSOC_alert": ["Succeeded"] }
+      "runAfter": { "Read_current_incident": ["Succeeded"] }
     },
     "Reject_ambiguous_verdict": {
       "type": "If",
@@ -80,86 +68,50 @@
       "else": { "actions": {} },
       "runAfter": { "Eligible_verdict_labels": ["Succeeded"] }
     },
-    "Reject_unknown_classification": {
-      "type": "If",
-      "expression": "@and(equals(body('Read_current_incident')?['properties']?['status'], 'Closed'), not(contains(createArray('TruePositive', 'FalsePositive', 'BenignPositive', 'Undetermined'), body('Read_current_incident')?['properties']?['classification'])))",
-      "actions": {
-        "Fail_unknown_classification": {
-          "type": "Terminate",
-          "inputs": { "runStatus": "Failed", "runError": { "code": "UnknownClassification", "message": "Closed Sentinel Incident has no supported classification." } }
-        }
-      },
-      "else": { "actions": {} },
-      "runAfter": { "Reject_ambiguous_verdict": ["Succeeded"] }
-    },
-    "Desired_AiSOC_status": {
-      "type": "Compose",
-      "inputs": "@if(equals(body('Read_current_incident')?['properties']?['classification'], 'FalsePositive'), 'false_positive', if(equals(body('Read_current_incident')?['properties']?['classification'], 'Undetermined'), 'closed', 'resolved'))",
-      "runAfter": { "Reject_unknown_classification": ["Succeeded"] }
-    },
-    "Sync_closed_classification": {
-      "type": "If",
-      "expression": "@and(equals(body('Read_current_incident')?['properties']?['status'], 'Closed'), not(equals(body('Resolve_AiSOC_alert')?['status'], outputs('Desired_AiSOC_status'))))",
-      "actions": {
-        "Patch_AiSOC_status": {
-          "type": "Http",
-          "inputs": {
-            "method": "PATCH",
-            "uri": "@concat(parameters('aisocApiBaseUrl'), '/api/v1/alerts/', body('Resolve_AiSOC_alert')?['id'])",
-            "headers": {
-              "Authorization": "@concat('Bearer ', parameters('aisocApiKey'))",
-              "Content-Type": "application/json"
-            },
-            "body": { "status": "@outputs('Desired_AiSOC_status')" }
-          },
-          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
-          "runAfter": {}
-        },
-        "Verify_AiSOC_status": {
-          "type": "If",
-          "expression": "@equals(body('Patch_AiSOC_status')?['status'], outputs('Desired_AiSOC_status'))",
-          "actions": {},
-          "else": {
-            "actions": {
-              "Fail_status_mismatch": {
-                "type": "Terminate",
-                "inputs": { "runStatus": "Failed", "runError": { "code": "StatusMismatch", "message": "AiSOC did not confirm the requested status." } }
-              }
-            }
-          },
-          "runAfter": { "Patch_AiSOC_status": ["Succeeded"] }
-        }
-      },
-      "else": { "actions": {} },
-      "runAfter": { "Desired_AiSOC_status": ["Succeeded"] }
-    },
     "Forward_eligible_verdict": {
       "type": "If",
       "expression": "@equals(length(body('Eligible_verdict_labels')), 1)",
       "actions": {
-        "Read_alert_detail": {
+        "Read_incident_comments": {
           "type": "Http",
           "inputs": {
             "method": "GET",
-            "uri": "@concat(parameters('aisocApiBaseUrl'), '/api/v1/alerts/', body('Resolve_AiSOC_alert')?['id'])",
-            "headers": { "Authorization": "@concat('Bearer ', parameters('aisocApiKey'))" }
+            "uri": "@concat('https://management.azure.com', triggerBody()?['object']?['id'], '/comments?api-version=2024-03-01')",
+            "authentication": {
+              "type": "ManagedServiceIdentity",
+              "audience": "https://management.azure.com/"
+            }
           },
-          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+          "runtimeConfiguration": { "secureData": { "properties": ["outputs"] } },
           "runAfter": {}
         },
-        "Format_recommendations": {
-          "type": "Select",
+        "Investigation_comments": {
+          "type": "Query",
           "inputs": {
-            "from": "@take(coalesce(body('Read_alert_detail')?['recommended_actions'], json('[]')), 10)",
-            "select": "@concat('· ', take(item()?['action'], 400))"
+            "from": "@coalesce(body('Read_incident_comments')?['value'], json('[]'))",
+            "where": "@and(startsWith(coalesce(item()?['properties']?['message'], ''), 'AiSOC deep investigation proposed response (dry-run; review before execution).'), contains(coalesce(item()?['properties']?['message'], ''), 'Recommended actions:'))"
           },
           "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
-          "runAfter": { "Read_alert_detail": ["Succeeded"] }
+          "runAfter": { "Read_incident_comments": ["Succeeded"] }
+        },
+        "Verify_investigation_comment": {
+          "type": "If",
+          "expression": "@and(equals(length(body('Investigation_comments')), 1), empty(body('Read_incident_comments')?['nextLink']))",
+          "actions": {},
+          "else": {
+            "actions": {
+              "Fail_missing_investigation": {
+                "type": "Terminate",
+                "inputs": { "runStatus": "Failed", "runError": { "code": "InvestigationCommentMismatch", "message": "Expected exactly one complete AiSOC investigation comment on this Incident." } }
+              }
+            }
+          },
+          "runAfter": { "Investigation_comments": ["Succeeded"] }
         },
         "Format_feishu_message": {
           "type": "Compose",
-          "inputs": "@concat('告警：', take(coalesce(body('Read_alert_detail')?['title'], '未提供'), 200), decodeUriComponent('%0A'), '检测说明：', take(coalesce(body('Read_alert_detail')?['description'], '未提供'), 1000), decodeUriComponent('%0A'), '主机：', if(empty(coalesce(body('Read_alert_detail')?['affected_hosts'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_hosts'])), 100)), decodeUriComponent('%0A'), 'IP：', if(empty(coalesce(body('Read_alert_detail')?['affected_ips'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_ips'])), 45)), decodeUriComponent('%0A'), '研判：', replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', ''), ' · 置信度 ', if(equals(body('Read_alert_detail')?['ai_score'], null), '未提供', formatNumber(mul(float(body('Read_alert_detail')?['ai_score']), 100), '0')), decodeUriComponent('%0A'), '摘要：', take(coalesce(body('Read_alert_detail')?['ai_summary'], '未提供'), 1000), decodeUriComponent('%0A'), '处置建议：', decodeUriComponent('%0A'), if(empty(body('Format_recommendations')), '未提供，请人工核实', join(body('Format_recommendations'), decodeUriComponent('%0A'))))",
-          "runAfter": { "Format_recommendations": ["Succeeded"] }
+          "inputs": "@concat('告警：', take(coalesce(body('Read_current_incident')?['properties']?['title'], '未提供'), 200), decodeUriComponent('%0A'), '检测说明：', take(coalesce(body('Read_current_incident')?['properties']?['description'], '未提供'), 1000), decodeUriComponent('%0A'), '主机/IP：未提供（请查看 Sentinel 实体）', decodeUriComponent('%0A'), '研判：', replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', ''), ' · 置信度 未提供', decodeUriComponent('%0A'), '摘要：未提供（请查看 Sentinel Incident）', decodeUriComponent('%0A'), '处置建议（深入调查草案，需人工核实）：', decodeUriComponent('%0A'), take(trim(last(split(first(body('Investigation_comments'))?['properties']?['message'], 'Recommended actions:'))), 2500))",
+          "runAfter": { "Verify_investigation_comment": ["Succeeded"] }
         },
         "Post_webhook": {
           "type": "Http",
@@ -194,7 +146,7 @@
         }
       },
       "else": { "actions": {} },
-      "runAfter": { "Sync_closed_classification": ["Succeeded"] }
+      "runAfter": { "Reject_ambiguous_verdict": ["Succeeded"] }
     }
   },
   "outputs": {}

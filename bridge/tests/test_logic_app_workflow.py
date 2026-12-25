@@ -7,20 +7,30 @@ WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / "logic-app" / "workflow
 
 
 class FeishuWorkflowTests(unittest.TestCase):
-    def test_feishu_notification_uses_alert_fields_and_checks_business_ack(self):
+    def test_feishu_notification_reads_only_sentinel_incident_and_comment(self):
         definition = json.loads(WORKFLOW.read_text())
         self.assertEqual(definition["parameters"]["webhookType"]["allowedValues"], ["feishu"])
+        self.assertNotIn("aisocApiKey", definition["parameters"])
+        self.assertNotIn("aisocApiBaseUrl", definition["parameters"])
         actions = definition["actions"]["Forward_eligible_verdict"]["actions"]
-        detail = actions["Read_alert_detail"]
-        self.assertIn("body('Resolve_AiSOC_alert')?['id']", detail["inputs"]["uri"])
-        self.assertEqual(detail["runtimeConfiguration"]["secureData"]["properties"], ["inputs", "outputs"])
+        self.assertNotIn("Resolve_AiSOC_alert", definition["actions"])
+        self.assertNotIn("Read_alert_detail", actions)
+        comments = actions["Read_incident_comments"]
+        self.assertIn("triggerBody()?['object']?['id']", comments["inputs"]["uri"])
+        self.assertIn("/comments?api-version=", comments["inputs"]["uri"])
+        self.assertEqual(comments["inputs"]["authentication"]["type"], "ManagedServiceIdentity")
+        self.assertIn("AiSOC deep investigation proposed response", actions["Investigation_comments"]["inputs"]["where"])
+        guard = actions["Verify_investigation_comment"]
+        self.assertIn("equals(length(body('Investigation_comments')), 1)", guard["expression"])
+        self.assertIn("nextLink", guard["expression"])
+        self.assertEqual(guard["else"]["actions"]["Fail_missing_investigation"]["inputs"]["runStatus"], "Failed")
 
         message = actions["Format_feishu_message"]["inputs"]
-        for field in ("title", "description", "affected_hosts", "affected_ips", "ai_score", "ai_summary"):
-            self.assertIn(f"body('Read_alert_detail')?['{field}']", message)
-        self.assertIn("body('Format_recommendations')", message)
+        for field in ("title", "description"):
+            self.assertIn(f"body('Read_current_incident')?['properties']?['{field}']", message)
+        self.assertIn("first(body('Investigation_comments'))?['properties']?['message']", message)
         self.assertIn("first(body('Eligible_verdict_labels'))", message)
-        self.assertEqual(actions["Format_recommendations"]["runtimeConfiguration"]["secureData"]["properties"], ["inputs", "outputs"])
+        self.assertNotIn("Read_alert_detail", message)
 
         webhook = actions["Post_webhook"]
         self.assertEqual(webhook["inputs"]["body"], {"msg_type": "text", "content": {"text": "@outputs('Format_feishu_message')"}})

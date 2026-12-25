@@ -7,13 +7,6 @@ param sentinelConnectionId string = resourceId('Microsoft.Web/connections', 'ais
 @description('Microsoft Entra tenant containing the Sentinel workspace.')
 param sentinelTenantId string
 
-@description('HTTPS base URL of the AiSOC API, without a trailing slash. Set before enabling the playbook.')
-param aisocApiBaseUrl string = ''
-
-@secure()
-@description('AiSOC API key with alerts:read and alerts:write on the intended tenant.')
-param aisocApiKey string = ''
-
 @secure()
 @description('HTTPS webhook URL. Its receiver must deduplicate the Idempotency-Key header.')
 param webhookUrl string = ''
@@ -54,12 +47,6 @@ resource playbook 'Microsoft.Logic/workflows@2019-05-01' = {
       workspaceArmId: {
         value: workspace.id
       }
-      aisocApiBaseUrl: {
-        value: aisocApiBaseUrl
-      }
-      aisocApiKey: {
-        value: aisocApiKey
-      }
       webhookUrl: {
         value: webhookUrl
       }
@@ -70,13 +57,12 @@ resource playbook 'Microsoft.Logic/workflows@2019-05-01' = {
   }
 }
 
-// Sentinel's rule schema cannot select classification changes directly. The
-// supported labels-added and closed-status changes cover the two actionable paths.
+// The notification reads only incidents with a newly added verdict label.
 resource automationRule 'Microsoft.SecurityInsights/automationRules@2024-09-01' = if (deployAutomationRule) {
   name: guid(workspace.id, playbookName)
   scope: workspace
   properties: {
-    displayName: 'AiSOC Sentinel verdict forwarding and classification sync'
+    displayName: 'AiSOC Sentinel verdict forwarding'
     order: 100
     triggeringLogic: {
       isEnabled: false
@@ -84,27 +70,10 @@ resource automationRule 'Microsoft.SecurityInsights/automationRules@2024-09-01' 
       triggersWhen: 'Updated'
       conditions: [
         {
-          conditionType: 'Boolean'
+          conditionType: 'PropertyArrayChanged'
           conditionProperties: {
-            operator: 'Or'
-            innerConditions: [
-              {
-                conditionType: 'PropertyArrayChanged'
-                conditionProperties: {
-                  arrayType: 'Labels'
-                  changeType: 'Added'
-                }
-              }
-              {
-                conditionType: 'PropertyChanged'
-                conditionProperties: {
-                  propertyName: 'IncidentStatus'
-                  changeType: 'ChangedTo'
-                  operator: 'Equals'
-                  propertyValues: ['Closed']
-                }
-              }
-            ]
+            arrayType: 'Labels'
+            changeType: 'Added'
           }
         }
       ]
