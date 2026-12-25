@@ -20,7 +20,7 @@ class FeishuWorkflowTests(unittest.TestCase):
             self.assertIn(f"body('Read_alert_detail')?['{field}']", message)
         self.assertIn("body('Format_recommendations')", message)
         self.assertIn("first(body('Eligible_verdict_labels'))", message)
-        self.assertEqual(actions["Format_feishu_message"]["runtimeConfiguration"]["secureData"]["properties"], ["inputs", "outputs"])
+        self.assertEqual(actions["Format_recommendations"]["runtimeConfiguration"]["secureData"]["properties"], ["inputs", "outputs"])
 
         webhook = actions["Post_webhook"]
         self.assertEqual(webhook["inputs"]["body"], {"msg_type": "text", "content": {"text": "@outputs('Format_feishu_message')"}})

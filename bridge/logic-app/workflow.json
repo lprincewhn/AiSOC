@@ -159,7 +159,6 @@
         "Format_feishu_message": {
           "type": "Compose",
           "inputs": "@concat('告警：', take(coalesce(body('Read_alert_detail')?['title'], '未提供'), 200), decodeUriComponent('%0A'), '检测说明：', take(coalesce(body('Read_alert_detail')?['description'], '未提供'), 1000), decodeUriComponent('%0A'), '主机：', if(empty(coalesce(body('Read_alert_detail')?['affected_hosts'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_hosts'])), 100)), decodeUriComponent('%0A'), 'IP：', if(empty(coalesce(body('Read_alert_detail')?['affected_ips'], json('[]'))), '未提供', take(string(first(body('Read_alert_detail')?['affected_ips'])), 45)), decodeUriComponent('%0A'), '研判：', replace(first(body('Eligible_verdict_labels'))?['labelName'], 'AiSOC-Triage-Verdict-', ''), ' · 置信度 ', if(equals(body('Read_alert_detail')?['ai_score'], null), '未提供', formatNumber(mul(float(body('Read_alert_detail')?['ai_score']), 100), '0')), decodeUriComponent('%0A'), '摘要：', take(coalesce(body('Read_alert_detail')?['ai_summary'], '未提供'), 1000), decodeUriComponent('%0A'), '处置建议：', decodeUriComponent('%0A'), if(empty(body('Format_recommendations')), '未提供，请人工核实', join(body('Format_recommendations'), decodeUriComponent('%0A'))))",
-          "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
           "runAfter": { "Format_recommendations": ["Succeeded"] }
         },
         "Post_webhook": {
