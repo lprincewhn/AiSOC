@@ -31,6 +31,7 @@ class Alert(Base):
     # Source
     connector_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     connector_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    external_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_event_ids: Mapped[list] = mapped_column(JSONB, default=list)
     ocsf_class_uid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Detection-rule / Splunk saved-search provenance (issue #568) — explicit

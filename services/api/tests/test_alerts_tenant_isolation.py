@@ -47,6 +47,7 @@ from app.api.v1.endpoints.alerts import (
     AlertUpdateRequest,
     escalate_alert,
     get_alert,
+    get_alert_by_sentinel_incident,
     get_alert_queue,
     get_alert_stats,
     list_alerts,
@@ -63,6 +64,37 @@ from fastapi import HTTPException, Request
 # ────────────────────────────────────────────────────────────────────────────
 # Fixtures / helpers
 # ────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_sentinel_incident_resolution_is_exact_and_tenant_scoped() -> None:
+    tenant = uuid.uuid4()
+    incident = uuid.uuid4()
+    alert_id = uuid.uuid4()
+    db = AsyncMock()
+    db.execute.return_value.all = MagicMock(return_value=[(alert_id, "triaged")])
+
+    result = await get_alert_by_sentinel_incident(incident, _user(tenant), db)
+
+    assert result.id == alert_id
+    assert result.status == "triaged"
+    statement = db.execute.call_args.args[0]
+    sql = str(statement.compile())
+    values = statement.compile().params.values()
+    assert "tenant_id" in sql and "connector_type" in sql and "external_id" in sql
+    assert tenant in values
+    assert str(incident) in values
+    assert "microsoft_sentinel" in values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("matches", "expected"), [([], 404), ([(uuid.uuid4(), "new"), (uuid.uuid4(), "new")], 409)])
+async def test_sentinel_incident_resolution_refuses_missing_or_ambiguous_mapping(matches, expected) -> None:
+    db = AsyncMock()
+    db.execute.return_value.all = MagicMock(return_value=matches)
+    with pytest.raises(HTTPException) as exc:
+        await get_alert_by_sentinel_incident(uuid.uuid4(), _user(), db)
+    assert exc.value.status_code == expected
 
 
 def _http_request(query_string: bytes = b"") -> Request:
