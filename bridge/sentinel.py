@@ -13,6 +13,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 API_VERSION = "2024-03-01"
 RISK = {"low", "medium", "high", "critical"}
@@ -41,6 +43,7 @@ def config():
     missing = [key for key in required if not os.environ.get(key)]
     if missing:
         raise ValueError("missing configuration: " + ", ".join(missing))
+    concurrency()
     tenant = str(uuid.UUID(os.environ["AISOC_SENTINEL_TENANT_ID"]))
     base = os.environ["AISOC_AGENTS_URL"].rstrip("/")
     if urllib.parse.urlsplit(base).scheme not in ("http", "https") or not urllib.parse.urlsplit(base).netloc:
@@ -55,6 +58,13 @@ def config():
     for key in ("tenant", "appId", "subscriptionId"):
         uuid.UUID(cred[key])
     return tenant, base, cred
+
+
+def concurrency():
+    value = int(os.environ.get("AISOC_BRIDGE_CONCURRENCY", "5"))
+    if value < 1 or value > 32:
+        raise ValueError("AISOC_BRIDGE_CONCURRENCY must be between 1 and 32")
+    return value
 
 
 def query(sql):
@@ -274,7 +284,7 @@ def main(*, cleanup=True):
         raise ValueError("empty Agents token")
     root = pathlib.Path(os.environ["AISOC_BRIDGE_STATE_DIR"])
     root.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(root / "sentinel.sqlite") as db:
+    with closing(sqlite3.connect(root / "sentinel.sqlite")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (alert_id TEXT PRIMARY KEY, verdict_event TEXT NOT NULL,"
             " incident_id TEXT NOT NULL, title TEXT NOT NULL, run_id TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)"
@@ -296,39 +306,69 @@ def main(*, cleanup=True):
             db.execute("DELETE FROM runs WHERE delivered=1 AND response_delivered=1 AND delivered_at < datetime('now', '-7 days')")
             db.commit()
         db.execute("CREATE TABLE IF NOT EXISTS absent (alert_id TEXT PRIMARY KEY, incident_id TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS queued (alert_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         known = {
             row[0]: row
             for row in db.execute("SELECT alert_id, verdict_event, incident_id, title, run_id, delivered, response_delivered FROM runs")
         }
-        rows = candidates(tenant, [alert_id for alert_id, previous in known.items() if not previous[6]])
+        queued = {row[0]: json.loads(row[1]) for row in db.execute("SELECT alert_id, payload FROM queued ORDER BY rowid")}
+        pending_ids = list(dict.fromkeys([alert_id for alert_id, previous in known.items() if not previous[6]] + list(queued)))
+        rows = candidates(tenant, pending_ids)
         for row in rows:
             previous = known.get(row["alert_id"])
             if previous and (previous[1], previous[2], previous[3]) != (row["verdict_event"], row["incident_id"], row["title"]):
                 raise RuntimeError("alert verdict or Incident mapping changed; manual review required")
-        pending = [row for row in rows if row["alert_id"] not in known or not known[row["alert_id"]][6]]
+        for row in rows:
+            saved = queued.get(row["alert_id"])
+            if saved and any(saved[key] != row[key] for key in ("verdict_event", "incident_id", "title")):
+                raise RuntimeError("queued alert verdict or Incident mapping changed; manual review required")
+            if row["alert_id"] not in known or not known[row["alert_id"]][6]:
+                db.execute("INSERT OR IGNORE INTO queued VALUES (?, ?)", (row["alert_id"], json.dumps(row)))
+                queued.setdefault(row["alert_id"], row)
+        db.commit()
+        pending = [row for row in queued.values() if row["alert_id"] not in known or not known[row["alert_id"]][6]]
         absent = dict(db.execute("SELECT alert_id, incident_id FROM absent"))
         pending = [row for row in pending if absent.get(row["alert_id"]) != row["incident_id"]]
         if not pending:
             return
         access_token = sentinel_token(cred)
-        row = None
-        for candidate in pending:
+        active = [row for row in pending if row["alert_id"] in known]
+        waiting = [row for row in pending if row["alert_id"] not in known]
+        limit = concurrency()
+        selected = active + waiting[: max(0, limit - len(active))]
+    errors = []
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        futures = [(row, pool.submit(process_candidate, root, row, tenant, base, cred, agent_token, access_token)) for row in selected]
+        for row, future in futures:
             try:
-                read_incident(candidate, cred, access_token)
-            except RequestError as error:
-                if error.status != 404 or candidate["alert_id"] in known:
-                    raise
-                db.execute(
-                    "INSERT OR REPLACE INTO absent VALUES (?, ?)",
-                    (candidate["alert_id"], candidate["incident_id"]),
+                future.result()
+            except BRIDGE_ERRORS as error:
+                print(
+                    f"Sentinel bridge candidate failed alert={row['alert_id']}: {type(error).__name__}: {error}",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                db.commit()
-                continue
-            row = candidate
-            break
-        if row is None:
+                errors.append(error)
+    if errors:
+        raise errors[0]
+
+
+def process_candidate(root, row, tenant, base, cred, agent_token, access_token):
+    # Each worker owns its SQLite connection; network calls never hold a write transaction.
+    with closing(sqlite3.connect(root / "sentinel.sqlite", timeout=30)) as db, db:
+        previous = db.execute(
+            "SELECT alert_id, verdict_event, incident_id, title, run_id, delivered, response_delivered FROM runs WHERE alert_id=?",
+            (row["alert_id"],),
+        ).fetchone()
+        try:
+            read_incident(row, cred, access_token)
+        except RequestError as error:
+            if error.status != 404 or previous is not None:
+                raise
+            db.execute("INSERT OR REPLACE INTO absent VALUES (?, ?)", (row["alert_id"], row["incident_id"]))
+            db.execute("DELETE FROM queued WHERE alert_id=?", (row["alert_id"],))
+            db.commit()
             return
-        previous = known.get(row["alert_id"])
         if previous is None:
             body = {
                 "alert_summary": (row["title"] + "\n" + (row["description"] or "")[:1000])[:2000],
@@ -372,6 +412,7 @@ def main(*, cleanup=True):
             "UPDATE runs SET delivered=1, response_delivered=1, delivered_at=CURRENT_TIMESTAMP WHERE alert_id=?",
             (row["alert_id"],),
         )
+        db.execute("DELETE FROM queued WHERE alert_id=?", (row["alert_id"],))
         db.commit()
         print("labels and recommendations confirmed alert=" + row["alert_id"] + " run=" + run_id, flush=True)
 

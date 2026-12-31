@@ -4,7 +4,10 @@ import os
 import pathlib
 import sqlite3
 import tempfile
+import threading
 import unittest
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / "sentinel.py"
@@ -38,6 +41,75 @@ ROW = {
 
 
 class SentinelBridgeTests(unittest.TestCase):
+    def test_five_concurrent_launches_and_durable_backlog_with_real_http(self):
+        rows = [{**ROW, "alert_id": str(uuid.uuid4()), "incident_id": str(uuid.uuid4())} for _ in range(7)]
+        barrier = threading.Barrier(5)
+        launches = []
+        completed = False
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, body):
+                payload = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                launches.append(self.path)
+                if len(launches) <= 5:
+                    barrier.wait(timeout=10)
+                self.respond({"run_id": str(uuid.uuid4())})
+
+            def do_GET(self):
+                self.respond(
+                    {
+                        "status": "completed" if completed else "running",
+                        "responder": {"dry_run": True, "risk_level": "low", "recommended_actions": ["review"]},
+                    }
+                )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "token").write_text("test-token")
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"AISOC_AGENTS_TOKEN_FILE": str(root / "token"), "AISOC_BRIDGE_STATE_DIR": tmp, "AISOC_BRIDGE_CONCURRENCY": "5"},
+                    ),
+                    mock.patch.object(bridge, "config", return_value=(TENANT, f"http://127.0.0.1:{server.server_port}", CREDENTIAL)),
+                    mock.patch.object(bridge, "candidates", side_effect=[rows, [], [], [], []]),
+                    mock.patch.object(bridge, "sentinel_token", return_value="token"),
+                    mock.patch.object(bridge, "read_incident", return_value={"properties": {}}),
+                    mock.patch.object(bridge, "write_comment"),
+                    mock.patch.object(bridge, "write_labels"),
+                ):
+                    bridge.main()
+                    self.assertEqual(len(launches), 5)
+                    bridge.main()
+                    self.assertEqual(len(launches), 5)
+                    completed = True
+                    bridge.main()
+                    bridge.main()
+                    self.assertEqual(len(launches), 7)
+                    bridge.main()
+                with sqlite3.connect(root / "sentinel.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM runs WHERE response_delivered=1").fetchone()[0], 7)
+                    self.assertEqual(db.execute("SELECT count(*) FROM queued").fetchone()[0], 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_loop_polls_each_minute_and_prunes_only_daily(self):
         with (
             mock.patch.object(bridge, "main", side_effect=[None, RuntimeError("temporary failure"), None, KeyboardInterrupt]) as poll,

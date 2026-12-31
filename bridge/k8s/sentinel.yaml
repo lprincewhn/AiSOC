@@ -44,6 +44,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           env:
+            - name: AISOC_BRIDGE_CONCURRENCY
+              value: "5"
             - name: AISOC_SENTINEL_TENANT_ID
               value: REPLACE_WITH_AISOC_TENANT_ID
             - name: AISOC_AGENTS_URL
